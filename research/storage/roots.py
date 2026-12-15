@@ -30,6 +30,15 @@ class StorageRoots:
     data_dir: Path
     cache_dir: Path
     archive_dir: Path | None
+    # DU-1A isolation roots (optional until explicitly configured).
+    legacy_read_roots: tuple[Path, ...] = ()
+    bulk_data_root: Path | None = None
+    cache_write_root: Path | None = None
+    scratch_root: Path | None = None
+    temp_root: Path | None = None
+    warehouse_root: Path | None = None
+    ops_state_root: Path | None = None
+    test_artifact_root: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -47,18 +56,29 @@ def _resolve(raw: str | None, default: Path) -> Path:
     return Path(raw).expanduser().resolve()
 
 
+def _resolve_optional(raw: str | None) -> Path | None:
+    if raw is None or str(raw).strip() == "":
+        return None
+    return Path(str(raw)).expanduser().resolve()
+
+
 def _policy_local_path(repo_root: Path) -> Path:
     return repo_root / POLICY_LOCAL_REL
 
 
-def read_persistent_archive_dir(repo_root: Path = REPO_ROOT) -> str | None:
+def _read_policy_local(repo_root: Path) -> dict:
     path = _policy_local_path(repo_root)
     if not path.is_file():
-        return None
+        return {}
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return None
+        return {}
+    return raw if isinstance(raw, dict) else {}
+
+
+def read_persistent_archive_dir(repo_root: Path = REPO_ROOT) -> str | None:
+    raw = _read_policy_local(repo_root)
     val = raw.get("archive_dir")
     if val is None or str(val).strip() == "":
         return None
@@ -89,7 +109,18 @@ def load_roots(
     *,
     archive_dir_override: Path | str | None = None,
 ) -> StorageRoots:
+    """Backward-compatible roots loader (data/cache/archive). Prefer load_isolation_roots."""
+    return load_isolation_roots(repo_root, archive_dir_override=archive_dir_override)
+
+
+def load_isolation_roots(
+    repo_root: Path = REPO_ROOT,
+    *,
+    archive_dir_override: Path | str | None = None,
+) -> StorageRoots:
+    """Load legacy + optional isolation roots. Missing bulk roots stay None (fail-closed)."""
     repo_root = Path(repo_root).resolve()
+    policy = _read_policy_local(repo_root)
     data = _resolve(os.environ.get("KALSHI_DATA_DIR"), repo_root / "data")
     cache = _resolve(os.environ.get("KALSHI_CACHE_DIR"), data / "cache")
     if archive_dir_override is not None:
@@ -99,7 +130,59 @@ def load_roots(
     else:
         persisted = read_persistent_archive_dir(repo_root)
         archive = Path(persisted).expanduser().resolve() if persisted else None
-    return StorageRoots(repo_root=repo_root, data_dir=data, cache_dir=cache, archive_dir=archive)
+
+    bulk = _resolve_optional(
+        os.environ.get("KALSHI_BULK_DATA_DIR") or policy.get("bulk_data_root")
+    )
+    cache_write = _resolve_optional(
+        os.environ.get("KALSHI_CACHE_WRITE_DIR") or policy.get("cache_write_root")
+    )
+    scratch = _resolve_optional(
+        os.environ.get("KALSHI_SCRATCH_DIR") or policy.get("scratch_root")
+    )
+    temp = _resolve_optional(
+        os.environ.get("KALSHI_TEMP_DIR") or policy.get("temp_root")
+    )
+    warehouse = _resolve_optional(
+        os.environ.get("KALSHI_WAREHOUSE_DIR") or policy.get("warehouse_root")
+    )
+    test_art = _resolve_optional(
+        os.environ.get("KALSHI_TEST_ARTIFACT_DIR") or policy.get("test_artifact_root")
+    )
+    ops = _resolve_optional(policy.get("ops_state_root"))
+    if ops is None:
+        ops = (repo_root / "data" / "logs" / "storage").resolve()
+
+    legacy: list[Path] = [data]
+    for key in ("legacy_read_roots",):
+        raw_list = policy.get(key)
+        if isinstance(raw_list, list):
+            for item in raw_list:
+                p = _resolve_optional(str(item))
+                if p is not None and p not in legacy:
+                    legacy.append(p)
+    # Optional env-delimited extra legacy roots.
+    extra = os.environ.get("KALSHI_LEGACY_READ_DIRS")
+    if extra:
+        for part in extra.split(os.pathsep):
+            p = _resolve_optional(part)
+            if p is not None and p not in legacy:
+                legacy.append(p)
+
+    return StorageRoots(
+        repo_root=repo_root,
+        data_dir=data,
+        cache_dir=cache,
+        archive_dir=archive,
+        legacy_read_roots=tuple(legacy),
+        bulk_data_root=bulk,
+        cache_write_root=cache_write,
+        scratch_root=scratch,
+        temp_root=temp,
+        warehouse_root=warehouse,
+        ops_state_root=ops,
+        test_artifact_root=test_art,
+    )
 
 
 def archive_status(roots: StorageRoots | None = None) -> ArchiveStatus:

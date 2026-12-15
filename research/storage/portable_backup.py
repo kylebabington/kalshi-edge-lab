@@ -27,6 +27,7 @@ from .cas import ARCHIVE_BLOBS_REL, archive_blobs_dir, read_blob, sha256_bytes
 from .inventory import ARCHIVE_INV_NAME, ARCHIVE_META_NAME, LOCAL_META_REL, load_baseline_runs
 from .migrate_evidence import CAPTURE_REL, CHECKPOINT_REL
 from .roots import load_roots
+from .volume import same_failure_domain, volume_identity
 from .write import atomic_write_text
 
 BACKUP_SCHEMA = "kel_archive_backup_v1"
@@ -109,34 +110,6 @@ def logical_blob_sha(path: Path) -> str:
     if got != digest:
         raise BackupError(f"logical sha mismatch for {path}: {got} != {digest}")
     return got
-
-
-def volume_identity(path: Path) -> dict[str, Any]:
-    """Best-effort device identity. Same serial+drive means same failure domain."""
-    import ctypes
-    anchor = Path(path).resolve().anchor  # 'D:\\'
-    serial = ctypes.c_uint(0)
-    name_buf = ctypes.create_unicode_buffer(256)
-    fs_buf = ctypes.create_unicode_buffer(256)
-    ok = ctypes.windll.kernel32.GetVolumeInformationW(
-        anchor, name_buf, 256, ctypes.byref(serial), None, None, fs_buf, 256
-    )
-    return {
-        "anchor": anchor,
-        "volume_serial": int(serial.value) if ok else None,
-        "volume_label": name_buf.value if ok else None,
-        "filesystem": fs_buf.value if ok else None,
-        "path": str(Path(path).resolve()),
-    }
-
-
-def same_failure_domain(a: Path, b: Path) -> bool:
-    ia, ib = volume_identity(a), volume_identity(b)
-    if ia.get("anchor") and ia.get("anchor") == ib.get("anchor"):
-        return True
-    if ia.get("volume_serial") and ia.get("volume_serial") == ib.get("volume_serial"):
-        return True
-    return False
 
 
 def _baseline(repo_root: Path) -> list[str]:

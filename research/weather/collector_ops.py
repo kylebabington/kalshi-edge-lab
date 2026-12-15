@@ -28,7 +28,6 @@ import socket
 import subprocess
 import sys
 import tarfile
-import tempfile
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -218,8 +217,11 @@ def remote_ref_sha(remote: str, ref: str, *, ssh_command: str | None = None, tim
 
 @contextmanager
 def _scratch_dir(prefix: str) -> Iterator[Path]:
-    with tempfile.TemporaryDirectory(prefix=prefix, ignore_cleanup_errors=True) as tmp:
-        yield Path(tmp)
+    # DU-1A: project-scoped scratch; refuse silent Windows TEMP fallback.
+    from research.storage.temp import TEMP_RESEARCH_OUTPUT, temporary_directory
+
+    with temporary_directory(prefix=prefix, temp_class=TEMP_RESEARCH_OUTPUT) as tmp:
+        yield tmp
 
 
 # ---------------------------------------------------------------------------

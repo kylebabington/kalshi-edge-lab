@@ -6,8 +6,9 @@ Does not change frozen models, protocols, predictions, or evaluation methods.
 
 from .config import StorageConfig, load_config
 from .health import DiskHealth, assess_disk
+from .intent import StorageIntent
 from .policy import CLASS_IMMUTABLE, CLASS_APPEND_ONLY, CLASS_HTTP_CACHE, CLASS_TEMP, CLASS_REPORT, classify
-from .roots import ArchiveStatus, StorageRoots, archive_status, load_roots
+from .roots import ArchiveStatus, StorageRoots, archive_status, load_isolation_roots, load_roots
 
 __all__ = [
     "StorageConfig",
@@ -23,5 +24,7 @@ __all__ = [
     "StorageRoots",
     "ArchiveStatus",
     "load_roots",
+    "load_isolation_roots",
     "archive_status",
+    "StorageIntent",
 ]

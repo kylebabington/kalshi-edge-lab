@@ -27,7 +27,6 @@ import json
 import os
 import statistics
 import sys
-import tempfile
 import time
 import traceback
 from datetime import datetime, timezone
@@ -117,7 +116,10 @@ def covered_tickers(capture_dir: Path | None = None) -> dict[str, set]:
 
 
 def scheduling_milestones(now: float, session) -> tuple[list[dict], dict]:
-    with tempfile.TemporaryDirectory() as tmp:
+    # DU-1A: project-scoped scratch (no silent Windows TEMP on C:).
+    from research.storage.temp import TEMP_RESEARCH_OUTPUT, temporary_directory
+
+    with temporary_directory(prefix="kel-sched-", temp_class=TEMP_RESEARCH_OUTPUT) as tmp:
         f = Fetcher(root=Path(tmp), min_interval=LC.NETWORK["min_interval_s"], max_retries=LC.NETWORK["max_retries"],
                     timeout=LC.NETWORK["timeout_s"], session=session)
         params = {"limit": LC.PAGE_LIMITS["milestones"], "category": "Sports",
@@ -469,6 +471,20 @@ def main(argv=None) -> int:
     if a.stage == "status":
         print(json.dumps(_read_json(STATUS_PATH, {"status": "no cycle recorded"}), indent=1))
         return 0
+    # DU-1A: refuse integrated bulk capture unless destinations are authorized.
+    # Hardcoded CAPTURE_DIR/EVIDENCE_ROOT remain on C: until production remapping
+    # is separately approved — do not silently continue legacy C: bulk writes.
+    from research.storage.guard import BulkExecutionBlocked, require_bulk_execution_authorized
+    from research.sports.live import config as _LC
+
+    try:
+        require_bulk_execution_authorized(
+            purpose=a.purpose,
+            destinations=[_LC.CAPTURE_DIR, _LC.EVIDENCE_ROOT],
+        )
+    except BulkExecutionBlocked as exc:
+        print(json.dumps({"allowed": False, "reason": exc.reason, "details": exc.details}, indent=1))
+        return 22
     return run_cycle(dry_run=a.dry_run, settle_mode=a.settle, purpose=a.purpose)
 
 

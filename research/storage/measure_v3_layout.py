@@ -10,7 +10,6 @@ import gzip
 import json
 import os
 import shutil
-import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -67,8 +66,13 @@ def compare_sample(max_files: int = 8, max_bytes: int = 8_000_000) -> dict:
     payloads = [p.read_bytes() for p in bodies]
     # Repeat the set so dedup and hardlinks have something to share.
     repeated = payloads + payloads
-    tmp = Path(tempfile.mkdtemp(prefix="kel-v3-layout-"))
-    try:
+    from research.storage.temp import TEMP_ANALYTICAL, temporary_directory
+
+    with temporary_directory(
+        prefix="kel-v3-layout-",
+        temp_class=TEMP_ANALYTICAL,
+        estimated_bytes=max_bytes * 4,
+    ) as tmp:
         legacy = tmp / "legacy"
         hard = tmp / "hardlink"
         cas = tmp / "cas"
@@ -121,8 +125,6 @@ def compare_sample(max_files: int = 8, max_bytes: int = 8_000_000) -> dict:
             "dedup_savings_bytes": legacy_u["physical_allocated_bytes"] - hard_u["physical_allocated_bytes"],
             "compression_savings_bytes": hard_u["physical_allocated_bytes"] - cas_u["physical_allocated_bytes"],
         }
-    finally:
-        shutil.rmtree(tmp, ignore_errors=True)
 
 
 def main() -> None:

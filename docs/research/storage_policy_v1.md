@@ -2,6 +2,47 @@
 
 RESEARCH_ONLY / NO_BET. Operational storage rules for Kalshi Edge Lab. This document does **not** change any frozen experimental protocol, model, prediction journal, or evaluation method.
 
+## Related: DU-0 data utilization discovery (2026-12-15)
+
+Discovery-only assessment of C:/D: isolation, retention tiers, warehouse design, and roadmap:
+
+- [du0_current_state_2026-12-15.md](du0_current_state_2026-12-15.md)
+- [du0_data_inventory_2026-12-15.md](du0_data_inventory_2026-12-15.md)
+- [du0_c_drive_isolation_2026-12-15.md](du0_c_drive_isolation_2026-12-15.md)
+- [du0_research_opportunities_2026-12-15.md](du0_research_opportunities_2026-12-15.md)
+- [du0_retention_classification_2026-12-15.md](du0_retention_classification_2026-12-15.md)
+- [du0_analytical_warehouse_2026-12-15.md](du0_analytical_warehouse_2026-12-15.md)
+- [du0_reclamation_feasibility_2026-12-15.md](du0_reclamation_feasibility_2026-12-15.md)
+- [du0_roadmap_2026-12-15.md](du0_roadmap_2026-12-15.md)
+
+DU-0 does **not** change the live delete rules, admission thresholds, collectors, or roots below. Proposed C: isolation and higher free-space targets are design recommendations only until a later milestone implements them.
+
+## Related: DU-1A storage isolation (2026-12-15) — implemented, not production-activated
+
+Full report: [du1a_storage_isolation_2026-12-15.md](du1a_storage_isolation_2026-12-15.md).
+
+**Status: PARTIAL.** Centralized intents, fail-closed D: volume validation, workspace reservations, and project-scoped TEMP are implemented and tested. Production remapping and bulk-write authorization remain **disabled**. Disabled remapping does **not** authorize legacy C: bulk writes — integrated paths refuse instead.
+
+Key modules: `research/storage/intent.py`, `volume.py`, `resolve.py`, `workspace.py`, `temp.py`, `guard.py`. CLI: `python -m research.storage.run isolation-status`.
+
+Frozen protocol-pinned collectors (`collector_v3`, `live/capture`, hardcoded capture roots) were **not** edited; direct invocation remains a residual risk documented in the DU-1A report. Collectors/tasks/pause flag unchanged.
+
+## Related: DU-1B analytical pilot (2026-12-15) — PARTIAL
+
+Executive report: [du1b_pilot_2026-12-15.md](du1b_pilot_2026-12-15.md). Also: inventory, conversion benchmark, equivalence, queries, reclamation queue siblings.
+
+**Status: PARTIAL.** Invocation-scoped `analytical_writes_authorized` enables warehouse-only writes (not collectors). DuckDB 2.0.1 added. Bounded real samples converted to Parquet under `D:\kalshi-edge-lab-data\warehouse\du1b_pilot\`. No source deletion/relocation/compaction. Production bulk flags remain off. Retirement unauthorized.
+
+CLI: `python -m research.storage.du1b_pilot --authorize-analytical-pilot AUTHORIZE_ANALYTICAL_PILOT`.
+
+## Related: DU-1B.1 raw evidence eligibility (2026-12-15) — PARTIAL
+
+Report: [du1b1_eligibility_2026-12-15.md](du1b1_eligibility_2026-12-15.md).
+
+Resumable C: `raw_capture_v2` body census vs D: CAS/archive digests. Among 206,144 examined bodies (~47.25 GiB allocated), **100% had CAS presence**; 0 unique-only. All remain **BACKUP_BLOCKED**; retirement unauthorized. Artifacts under `D:\kalshi-edge-lab-data\warehouse\du1b1_eligibility\`.
+
+CLI: `python -m research.storage.du1b1_eligibility --authorize-analytical-pilot AUTHORIZE_ANALYTICAL_PILOT`.
+
 ## Why this exists
 
 The 2026-11-02 sports integrity audit showed that treating sha256-pinned capture bodies under `data/cache/sports/raw_capture_v2/` as a disposable HTTP cache destroyed irreplaceable evidence (Oct 23–29 unrestorable). Disk exhaustion also interrupted collectors. This policy separates **immutable evidence** from **reconstructable caches** and makes cleanup refuse the former by default.

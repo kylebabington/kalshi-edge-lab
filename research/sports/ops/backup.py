@@ -1241,7 +1241,12 @@ def verify_restore(cfg: SportsBackupConfig, *, repo_root: Path = REPO_ROOT, work
                    keep: bool = False, replay: bool = True) -> dict:
     """Hostile fresh clone -> manifest check -> restore into an empty isolated tree -> byte comparison
     with this repo -> offline replay and score verification inside the isolated tree."""
-    tmp = Path(tempfile.mkdtemp(prefix="kel-sports-restore-", dir=work))
+    if work is None:
+        # DU-1A: never default restore workspace to Windows TEMP on C:.
+        from research.storage.temp import require_scratch_root
+
+        work = require_scratch_root(estimated_bytes=256 * 1024 * 1024)
+    tmp = Path(tempfile.mkdtemp(prefix="kel-sports-restore-", dir=str(work)))
     out: dict = {"ok": False, "work_dir": str(tmp), "ref": cfg.ref}
     try:
         clone = tmp / "clone"

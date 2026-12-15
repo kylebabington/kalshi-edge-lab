@@ -77,6 +77,8 @@ def cmd_admit(root: Path, args: argparse.Namespace) -> int:
         return 4
     if decision.reason == "storage_safety_pause_flag":
         return 21
+    if decision.reason == "bulk_writes_not_authorized":
+        return 22
     return 20
 
 
@@ -105,6 +107,12 @@ def cmd_roots(root: Path) -> int:
         "data_dir": str(roots.data_dir),
         "cache_dir": str(roots.cache_dir),
         "archive_dir": None if roots.archive_dir is None else str(roots.archive_dir),
+        "legacy_read_roots": [str(p) for p in roots.legacy_read_roots],
+        "bulk_data_root": None if roots.bulk_data_root is None else str(roots.bulk_data_root),
+        "scratch_root": None if roots.scratch_root is None else str(roots.scratch_root),
+        "temp_root": None if roots.temp_root is None else str(roots.temp_root),
+        "warehouse_root": None if roots.warehouse_root is None else str(roots.warehouse_root),
+        "ops_state_root": None if roots.ops_state_root is None else str(roots.ops_state_root),
         "archive": {
             "configured": st.configured,
             "available": st.available,
@@ -112,9 +120,31 @@ def cmd_roots(root: Path) -> int:
             "free_bytes": st.free_bytes,
             "reason": st.reason,
         },
-        "env": ["KALSHI_DATA_DIR", "KALSHI_CACHE_DIR", "KALSHI_ARCHIVE_DIR",
-                "KALSHI_STORAGE_MAX_CACHE_GB", "KALSHI_STORAGE_CACHE_RETENTION_DAYS"],
+        "env": [
+            "KALSHI_DATA_DIR",
+            "KALSHI_CACHE_DIR",
+            "KALSHI_ARCHIVE_DIR",
+            "KALSHI_BULK_DATA_DIR",
+            "KALSHI_SCRATCH_DIR",
+            "KALSHI_TEMP_DIR",
+            "KALSHI_WAREHOUSE_DIR",
+            "KALSHI_STORAGE_MAX_CACHE_GB",
+            "KALSHI_STORAGE_CACHE_RETENTION_DAYS",
+        ],
     })
+    return 0
+
+
+def cmd_isolation_status(root: Path) -> int:
+    """Bounded DU-1A isolation diagnostics (no recursive C: scans)."""
+    from .guard import guard_diagnostics
+    from .workspace import list_reservations
+
+    payload = guard_diagnostics(repo_root=root)
+    payload["active_reservations"] = [
+        r for r in list_reservations(repo_root=root) if not r.get("released")
+    ]
+    _print(payload)
     return 0
 
 
@@ -509,6 +539,11 @@ def main(argv: list[str] | None = None) -> int:
     p_bs.add_argument("--dest", type=Path, required=True)
     p_bs.add_argument("--archive-dir", type=Path, default=None)
 
+    sub.add_parser(
+        "isolation-status",
+        help="DU-1A isolation diagnostics (roots, authorization, reservations, enforcement boundary)",
+    )
+
     args = ap.parse_args(argv)
     root = args.root
     if args.cmd == "policy":
@@ -574,6 +609,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_backup_restore(root, args)
     if args.cmd == "backup-status":
         return cmd_backup_status(root, args)
+    if args.cmd == "isolation-status":
+        return cmd_isolation_status(root)
     raise SystemExit(f"unknown command {args.cmd}")
 
 

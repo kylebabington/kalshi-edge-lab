@@ -151,6 +151,19 @@ def evaluate_sports_capture_admission(
         )
         return decision
 
+    # DU-1A: disabled production remapping must not authorize legacy C: bulk capture.
+    # Scheduler-integrated capture requires explicit bulk authorization + validated roots.
+    if not cfg.bulk_writes_authorized or not cfg.production_bulk_writes_enabled:
+        decision.allowed = False
+        decision.reason = "bulk_writes_not_authorized"
+        decision.notes.append(
+            "DU-1A isolation: production_bulk_writes_enabled and bulk_writes_authorized "
+            "default false. Disabled remapping does not restore legacy C: capture writes. "
+            "Direct invocation of frozen collector modules may bypass this gate — see "
+            "research.storage.guard.ENFORCEMENT_BOUNDARY."
+        )
+        return decision
+
     decision.allowed = True
     decision.reason = "ok"
     return decision

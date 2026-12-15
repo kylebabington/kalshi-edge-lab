@@ -5,3 +5,4 @@ pytest
 fastapi
 uvicorn
 httpx
+duckdb==2.0.1

@@ -430,6 +430,9 @@ def test_sports_capture_admission_reserve_and_pause(tmp_path):
         capture_admission_reserve_bytes=20 * 1024**3,
         capture_admission_default_predicted_growth_bytes=64 * 1024**2,
         capture_admission_growth_multiplier=2.0,
+        # DU-1A: capture allow path requires explicit bulk authorization.
+        production_bulk_writes_enabled=True,
+        bulk_writes_authorized=True,
     )
     # Below reserve → refuse
     d = AD.evaluate_sports_capture_admission(
@@ -437,12 +440,25 @@ def test_sports_capture_admission_reserve_and_pause(tmp_path):
     )
     assert d.allowed is False
     assert d.reason == "insufficient_reserve"
-    # Above reserve + margin → allow
+    # Above reserve + margin → allow when bulk authorized
     d = AD.evaluate_sports_capture_admission(
         repo_root=tmp_path, cfg=cfg, free_bytes=25 * 1024**3
     )
     assert d.allowed is True
     assert d.reason == "ok"
+    # DU-1A: without bulk authorization, refuse even with free space
+    cfg_blocked = CFG.StorageConfig(
+        free_critical_bytes=2 * 1024**3,
+        capture_admission_reserve_bytes=20 * 1024**3,
+        capture_admission_default_predicted_growth_bytes=64 * 1024**2,
+        production_bulk_writes_enabled=False,
+        bulk_writes_authorized=False,
+    )
+    d = AD.evaluate_sports_capture_admission(
+        repo_root=tmp_path, cfg=cfg_blocked, free_bytes=40 * 1024**3
+    )
+    assert d.allowed is False
+    assert d.reason == "bulk_writes_not_authorized"
     # Critical net still wins
     d = AD.evaluate_sports_capture_admission(
         repo_root=tmp_path, cfg=cfg, free_bytes=1 * 1024**3
@@ -461,8 +477,8 @@ def test_sports_capture_admission_reserve_and_pause(tmp_path):
         repo_root=tmp_path, cfg=cfg, free_bytes=40 * 1024**3
     )
     assert d.allowed is True
-    # CLI admit
-    assert storage_main(["--root", str(tmp_path), "admit"]) in (0, 4, 20, 21)
+    # CLI admit (live root typically refuses via pause or bulk auth → non-zero)
+    assert storage_main(["--root", str(tmp_path), "admit"]) in (0, 4, 20, 21, 22)
 
 
 # ------------------------------------------------------------------ migrate + archive-aware read

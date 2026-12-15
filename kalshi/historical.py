@@ -558,15 +558,17 @@ def classify_cached_inventory_pages(
     """Exact unique-ticker classification from cached raw pages (disk-backed SQLite)."""
     log = progress or (lambda _m: None)
     cache.ensure_dirs()
-    tmp_dir = cache.CACHE_ROOT / "inventory" / "tmp"
-    tmp_dir.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(
-        dir=str(tmp_dir),
+    # DU-1A: SQLite + WAL/journal spill on approved scratch (not C: cache/tmp by default).
+    from research.storage.temp import TEMP_SQLITE, mkstemp_in_scratch
+
+    fd, db_path = mkstemp_in_scratch(
         prefix=".inventory_reconcile.",
         suffix=".sqlite",
+        temp_class=TEMP_SQLITE,
+        estimated_bytes=512 * 1024 * 1024,
     )
     os.close(fd)
-    db_path = Path(tmp_name)
+    tmp_name = str(db_path)
     con: sqlite3.Connection | None = None
     try:
         con = sqlite3.connect(str(db_path))
