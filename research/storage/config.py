@@ -17,6 +17,7 @@ CONFIG_DIR = REPO_ROOT / "data" / "logs" / "storage"
 CONFIG_PATH = CONFIG_DIR / "storage_policy.local.json"
 STATUS_PATH = CONFIG_DIR / "disk_health.json"
 GROWTH_HISTORY_PATH = CONFIG_DIR / "disk_usage_history.jsonl"
+CAPTURE_GROWTH_PATH = CONFIG_DIR / "capture_storage_growth.jsonl"
 
 CONFIRM_TOKEN = "DELETE"
 
@@ -32,8 +33,15 @@ class CacheLimit:
 
 @dataclass
 class StorageConfig:
-    free_warning_bytes: int = 10 * 1024 * 1024 * 1024   # 10 GiB
-    free_critical_bytes: int = 2 * 1024 * 1024 * 1024    # 2 GiB
+    free_advisory_30_bytes: int = 30 * 1024 * 1024 * 1024  # 30 GiB advisory
+    free_advisory_20_bytes: int = 20 * 1024 * 1024 * 1024  # 20 GiB advisory
+    free_warning_bytes: int = 10 * 1024 * 1024 * 1024   # 10 GiB warning
+    free_critical_bytes: int = 2 * 1024 * 1024 * 1024    # 2 GiB critical (blocks capture)
+    # Scheduler-side sports capture admission (outside frozen v3 ops hashes).
+    # New captures refuse when free < reserve + predicted growth margin.
+    capture_admission_reserve_bytes: int = 20 * 1024 * 1024 * 1024  # 20 GiB hard reserve
+    capture_admission_growth_multiplier: float = 2.0  # recent per-capture physical × multiplier
+    capture_admission_default_predicted_growth_bytes: int = 64 * 1024 * 1024  # 64 MiB cold-start
     growth_lookback_hours: float = 24.0
     refuse_cleanup_when_collectors_busy: bool = True
     # Global regenerable-cache budget (immutable evidence excluded).
@@ -81,10 +89,22 @@ def load_config(path: Path | None = None, root: Path = REPO_ROOT) -> StorageConf
     if not p.is_file():
         return cfg
     raw = json.loads(p.read_text(encoding="utf-8"))
+    if "free_advisory_30_bytes" in raw:
+        cfg.free_advisory_30_bytes = int(raw["free_advisory_30_bytes"])
+    if "free_advisory_20_bytes" in raw:
+        cfg.free_advisory_20_bytes = int(raw["free_advisory_20_bytes"])
     if "free_warning_bytes" in raw:
         cfg.free_warning_bytes = int(raw["free_warning_bytes"])
     if "free_critical_bytes" in raw:
         cfg.free_critical_bytes = int(raw["free_critical_bytes"])
+    if "capture_admission_reserve_bytes" in raw:
+        cfg.capture_admission_reserve_bytes = int(raw["capture_admission_reserve_bytes"])
+    if "capture_admission_growth_multiplier" in raw:
+        cfg.capture_admission_growth_multiplier = float(raw["capture_admission_growth_multiplier"])
+    if "capture_admission_default_predicted_growth_bytes" in raw:
+        cfg.capture_admission_default_predicted_growth_bytes = int(
+            raw["capture_admission_default_predicted_growth_bytes"]
+        )
     if "growth_lookback_hours" in raw:
         cfg.growth_lookback_hours = float(raw["growth_lookback_hours"])
     if "refuse_cleanup_when_collectors_busy" in raw:
@@ -103,8 +123,15 @@ def config_as_dict(cfg: StorageConfig) -> dict:
         "schema": "kel_storage_policy_v1",
         "research_only": True,
         "no_bet": True,
+        "free_advisory_30_bytes": cfg.free_advisory_30_bytes,
+        "free_advisory_20_bytes": cfg.free_advisory_20_bytes,
         "free_warning_bytes": cfg.free_warning_bytes,
         "free_critical_bytes": cfg.free_critical_bytes,
+        "capture_admission_reserve_bytes": cfg.capture_admission_reserve_bytes,
+        "capture_admission_growth_multiplier": cfg.capture_admission_growth_multiplier,
+        "capture_admission_default_predicted_growth_bytes": (
+            cfg.capture_admission_default_predicted_growth_bytes
+        ),
         "growth_lookback_hours": cfg.growth_lookback_hours,
         "refuse_cleanup_when_collectors_busy": cfg.refuse_cleanup_when_collectors_busy,
         "max_cache_bytes": cfg.max_cache_bytes,
@@ -112,5 +139,7 @@ def config_as_dict(cfg: StorageConfig) -> dict:
         "cache_limits": [asdict(x) for x in cfg.cache_limits],
         "confirm_token": CONFIRM_TOKEN,
         "note": "Immutable evidence is never auto-deleted. Cleanup defaults to dry-run. "
-                "max_cache_bytes applies only to regenerable caches.",
+                "max_cache_bytes applies only to regenerable caches. "
+                "capture_admission_reserve_bytes is enforced by the sports scheduler wrapper "
+                "before starting a new capture; free_critical_bytes remains the final net.",
     }

@@ -246,6 +246,30 @@ def _cycle_body(log, now_fn, session, dry_run: bool, settle_mode: str, rec: dict
         if accepted:
             state["last_successful_capture_at"] = _iso(now_fn().timestamp())
         state["last_capture_run_at"] = _iso(now_fn().timestamp())
+        # Lightweight storage telemetry for this run tree only (no million-file scan).
+        run_id = cap.get("run_id")
+        if run_id:
+            try:
+                from research.storage.growth import record_capture_growth
+                growth = record_capture_growth(
+                    protocol=LC.PROTOCOL,
+                    run_id=run_id,
+                    capture_time=state.get("last_capture_run_at"),
+                    success=bool(ok and accepted),
+                    evidence_root=LC.EVIDENCE_ROOT / run_id,
+                    journal_paths=[
+                        LC.CAPTURE_DIR / "runs" / f"{run_id}.json",
+                    ],
+                )
+                rec["storage_growth"] = {
+                    "approximate_physical_growth_bytes": growth.approximate_physical_growth_bytes,
+                    "logical_payload_bytes": growth.logical_payload_bytes,
+                    "physical_growth_basis": growth.physical_growth_basis,
+                    "disk_level": growth.disk_level,
+                    "advisories": growth.advisories,
+                }
+            except Exception as exc:  # telemetry must never fail the capture cycle
+                rec["storage_growth"] = {"error": f"{type(exc).__name__}: {exc}"}
     else:
         rec["capture"] = {"skipped": "no competition due"}
     last_settle = state.get("last_settlement_check_ts")
@@ -372,20 +396,18 @@ def _disk_health_snapshot() -> dict | None:
         import shutil
         from datetime import datetime, timezone
         from research.storage.config import load_config
+        from research.storage.growth import disk_advisories
         from research.storage.health import append_usage_sample
         cfg = load_config()
         usage = shutil.disk_usage(str(REPO_ROOT))
-        level = "ok"
-        if usage.free <= cfg.free_critical_bytes:
-            level = "critical"
-        elif usage.free <= cfg.free_warning_bytes:
-            level = "warning"
+        level, advisories = disk_advisories(usage.free, cfg)
         try:
             append_usage_sample(REPO_ROOT)
         except OSError:
             pass
         return {
             "level": level,
+            "advisories": advisories,
             "free_bytes": usage.free,
             "free_gb": round(usage.free / (1024 ** 3), 3),
             "assessed_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),

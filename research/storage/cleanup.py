@@ -101,7 +101,9 @@ def iter_temp_candidates(root: Path, *, budget_s: float = 20.0) -> list[CleanupC
     ]
     skip_dir_names = {
         "raw_capture_v2", "raw_settlement_v1", "raw_challenger_itf_v1", "evidence_blobs_v1",
-        "capture_v2", "capture_v2_scores", "phase7", "phase7_historical_replay",
+        "raw_capture_v3_cas", "raw_settlement_v3_cas", "evidence_blobs_v3_cas",
+        "capture_v2", "capture_v2_scores", "capture_v3_cas", "capture_v3_cas_scores",
+        "phase7", "phase7_historical_replay",
     }
     for base in search_roots:
         if not base.exists():

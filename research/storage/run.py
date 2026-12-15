@@ -4,6 +4,7 @@ RESEARCH_ONLY / NO_BET.
 
     python -m research.storage.run policy
     python -m research.storage.run health
+    python -m research.storage.run admit               # sports capture free-space gate
     python -m research.storage.run cleanup              # dry-run (default)
     python -m research.storage.run cleanup --execute --confirm DELETE
     python -m research.storage.run report
@@ -18,8 +19,16 @@ from pathlib import Path
 
 from research.sports.core import REPO_ROOT
 
+from .admission import (
+    append_skip_record,
+    clear_storage_safety_pause,
+    evaluate_sports_capture_admission,
+    set_storage_safety_pause,
+    write_admission_status,
+)
 from .cleanup import run_cleanup
 from .config import CONFIRM_TOKEN, config_as_dict, load_config
+from .growth import summarize_growth
 from .health import assess_disk, class_summary, write_health_status
 from .policy import CLASS_LABELS
 from .roots import archive_status, load_roots
@@ -41,6 +50,34 @@ def cmd_health(root: Path, *, write: bool, quick: bool) -> int:
         write_health_status(health, root=root)
     _print(health.to_dict())
     return 0 if health.level != "critical" else 2
+
+
+def cmd_admit(root: Path, args: argparse.Namespace) -> int:
+    """Sports capture admission: exit 0 allow, 20 refuse reserve, 21 pause flag, 4 critical."""
+    decision = evaluate_sports_capture_admission(repo_root=root)
+    write_admission_status(decision, repo_root=root)
+    if args.set_pause and not decision.allowed:
+        set_storage_safety_pause(
+            reason=decision.reason,
+            repo_root=root,
+            free_gb_c=decision.free_gb_c,
+        )
+        decision.pause_flag_present = True
+        write_admission_status(decision, repo_root=root)
+    if args.clear_pause:
+        clear_storage_safety_pause(repo_root=root)
+        decision = evaluate_sports_capture_admission(repo_root=root)
+        write_admission_status(decision, repo_root=root)
+    if args.record_skip and not decision.allowed:
+        append_skip_record(decision, repo_root=root, purpose=args.purpose)
+    _print(decision.to_dict())
+    if decision.allowed:
+        return 0
+    if decision.reason == "disk_critical":
+        return 4
+    if decision.reason == "storage_safety_pause_flag":
+        return 21
+    return 20
 
 
 def cmd_cleanup(root: Path, args: argparse.Namespace) -> int:
@@ -247,6 +284,65 @@ def cmd_cas_stats(root: Path, args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_backup_create(root: Path, args: argparse.Namespace) -> int:
+    from .portable_backup import BackupError, assess_independent_backup, create_backup
+    from .roots import load_roots
+
+    roots = load_roots(root, archive_dir_override=args.archive_dir)
+    try:
+        kwargs = {}
+        if args.package_bytes:
+            kwargs["package_target_bytes"] = args.package_bytes
+        manifest = create_backup(
+            repo_root=root,
+            archive_dir=args.archive_dir or roots.archive_dir,
+            dest=args.dest,
+            **kwargs,
+        )
+    except BackupError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    arch = args.archive_dir or roots.archive_dir
+    status = assess_independent_backup(backup_dest=args.dest, archive_dir=Path(arch))
+    status_path = root / "data" / "logs" / "storage" / "independent_backup_status.json"
+    status_path.parent.mkdir(parents=True, exist_ok=True)
+    status_path.write_text(json.dumps(status, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    _print({"manifest_packages": len(manifest.get("packages") or []), "independent": status})
+    return 0
+
+
+def cmd_backup_restore(root: Path, args: argparse.Namespace) -> int:
+    from .portable_backup import BackupError, restore_backup
+
+    try:
+        report = restore_backup(
+            packages_dir=args.packages,
+            dest=args.dest,
+            approve_overwrite=args.approve_overwrite,
+        )
+    except BackupError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    _print(report)
+    return 0
+
+
+def cmd_backup_status(root: Path, args: argparse.Namespace) -> int:
+    from .portable_backup import BackupError, assess_independent_backup, verify_packages
+    from .roots import load_roots
+
+    try:
+        checked = verify_packages(args.dest)
+    except BackupError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    roots = load_roots(root, archive_dir_override=args.archive_dir)
+    arch = args.archive_dir or roots.archive_dir
+    status = assess_independent_backup(backup_dest=args.dest, archive_dir=Path(arch)) if arch else {}
+    _print({"packages_ok": checked["ok"], "problems": checked["problems"], "independent": status})
+    return 0 if checked["ok"] else 1
+
+
 def cmd_savings(root: Path, out: Path | None) -> int:
     """P5 combined savings report (actual vs estimated clearly labeled)."""
     import shutil
@@ -303,6 +399,30 @@ def main(argv: list[str] | None = None) -> int:
     p_h.add_argument("--write", action="store_true", help="persist data/logs/storage/disk_health.json")
     p_h.add_argument("--quick", action="store_true", help="free space + locks only (skip directory size walks)")
 
+    p_ad = sub.add_parser(
+        "admit",
+        help="sports capture free-space admission (reserve + predicted growth; outside frozen ops hashes)",
+    )
+    p_ad.add_argument("--purpose", default="scheduled", help="skip-journal purpose label")
+    p_ad.add_argument(
+        "--record-skip",
+        action="store_true",
+        help="append a skip journal row when admission refuses",
+    )
+    p_ad.add_argument(
+        "--set-pause",
+        action="store_true",
+        help="if refused, write sports_capture_storage_pause.json so scheduling cannot silently resume",
+    )
+    p_ad.add_argument(
+        "--clear-pause",
+        action="store_true",
+        help="remove storage pause flag then re-evaluate admission",
+    )
+
+    p_g = sub.add_parser("growth", help="summarize capture storage growth telemetry (no tree walks)")
+    p_g.add_argument("--lookback-hours", type=float, default=24.0)
+
     p_c = sub.add_parser("cleanup", help="list or delete eligible disposable files (dry-run default)")
     p_c.add_argument("--execute", action="store_true", help="actually delete (requires --confirm DELETE)")
     p_c.add_argument("--confirm", default=None, help=f"must be {CONFIRM_TOKEN} with --execute")
@@ -318,6 +438,24 @@ def main(argv: list[str] | None = None) -> int:
 
     p0 = sub.add_parser("p0-tmp", help="audit orphan inventory *.tmp candidates (never deletes)")
     p0.add_argument("--out", type=Path, default=None, help="optional copy of the candidate JSON")
+
+    p_mp = sub.add_parser(
+        "migrate-prospective",
+        help="incremental archival of completed prospective runs (never deletes; dry-run default)",
+    )
+    p_mp.add_argument("--execute", action="store_true", help="perform archival copy (default dry-run)")
+    p_mp.add_argument("--family", choices=["v2", "v3"], default="v2")
+    p_mp.add_argument("--batch-size", type=int, default=4)
+    p_mp.add_argument("--cooling-hours", type=float, default=48.0)
+    p_mp.add_argument("--archive-dir", type=Path, default=None)
+
+    p_nc = sub.add_parser(
+        "ntfs-compress-prospective",
+        help="NTFS-compress post-baseline v2 .body unique inodes (journals on D:; never deletes)",
+    )
+    p_nc.add_argument("--execute", action="store_true", help="perform compression (default dry-run)")
+    p_nc.add_argument("--min-free-gib", type=float, default=3.0)
+    p_nc.add_argument("--batch-size", type=int, default=200)
 
     p_m = sub.add_parser(
         "migrate-evidence",
@@ -357,12 +495,31 @@ def main(argv: list[str] | None = None) -> int:
     p_s = sub.add_parser("savings", help="P5 combined savings report")
     p_s.add_argument("--out", type=Path, default=None)
 
+    p_bc = sub.add_parser("backup-create", help="portable historical-evidence tar packages (staging)")
+    p_bc.add_argument("--dest", type=Path, required=True, help="package directory, not the authoritative archive")
+    p_bc.add_argument("--archive-dir", type=Path, default=None)
+    p_bc.add_argument("--package-bytes", type=int, default=None, help="target volume size (tests)")
+
+    p_br = sub.add_parser("backup-restore", help="restore packages into an empty archive directory")
+    p_br.add_argument("--packages", type=Path, required=True)
+    p_br.add_argument("--dest", type=Path, required=True)
+    p_br.add_argument("--approve-overwrite", action="store_true")
+
+    p_bs = sub.add_parser("backup-status", help="package checksums and independent-backup assessment")
+    p_bs.add_argument("--dest", type=Path, required=True)
+    p_bs.add_argument("--archive-dir", type=Path, default=None)
+
     args = ap.parse_args(argv)
     root = args.root
     if args.cmd == "policy":
         return cmd_policy(root)
     if args.cmd == "health":
         return cmd_health(root, write=args.write, quick=args.quick)
+    if args.cmd == "admit":
+        return cmd_admit(root, args)
+    if args.cmd == "growth":
+        _print(summarize_growth(repo_root=root, lookback_hours=args.lookback_hours))
+        return 0
     if args.cmd == "cleanup":
         return cmd_cleanup(root, args)
     if args.cmd == "report":
@@ -371,6 +528,32 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_roots(root)
     if args.cmd == "p0-tmp":
         return cmd_p0_tmp(root, args.out)
+    if args.cmd == "migrate-prospective":
+        from .migrate_prospective import migrate_prospective_batch
+        rep = migrate_prospective_batch(
+            repo_root=root,
+            archive_dir=args.archive_dir,
+            protocol_family=args.family,
+            batch_size=args.batch_size,
+            dry_run=not args.execute,
+            cooling_hours=args.cooling_hours,
+        )
+        _print(rep)
+        return 0 if not rep.get("refused") or not args.execute else 1
+    if args.cmd == "ntfs-compress-prospective":
+        from .ntfs_compress_prospective import run_compress
+        summary = run_compress(
+            repo_root=root,
+            min_free_bytes=int(args.min_free_gib * 1024**3),
+            batch_size=args.batch_size,
+            dry_run=not args.execute,
+        )
+        _print(summary)
+        if summary.get("failure_count"):
+            return 2
+        if summary.get("stopped_reason") == "integrity_fail":
+            return 2
+        return 0
     if args.cmd == "migrate-evidence":
         return cmd_migrate_evidence(root, args)
     if args.cmd == "build-inventory":
@@ -385,6 +568,12 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_cas_stats(root, args)
     if args.cmd == "savings":
         return cmd_savings(root, args.out)
+    if args.cmd == "backup-create":
+        return cmd_backup_create(root, args)
+    if args.cmd == "backup-restore":
+        return cmd_backup_restore(root, args)
+    if args.cmd == "backup-status":
+        return cmd_backup_status(root, args)
     raise SystemExit(f"unknown command {args.cmd}")
 
 

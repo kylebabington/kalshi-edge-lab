@@ -15,7 +15,7 @@ from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 
-from ..core import sha256_json
+from ..core import REPO_ROOT, sha256_json
 from ..live import capture as CP
 from ..live import config as LC
 from ..live import discover as D
@@ -63,19 +63,50 @@ def score_path(comp: str, cluster: str, ticker: str) -> Path:
 
 # ---------------------------------------------------------------- record scan and verification
 
+def _load_record(path: Path, excluded: Counter) -> dict | None:
+    """Load one capture JSON. Empty or corrupt files are counted, not treated as observations."""
+    try:
+        text = path.read_text(encoding="utf-8")
+        if not text.strip():
+            raise ValueError("empty file")
+        rec = json.loads(text)
+    except (OSError, ValueError) as exc:
+        excluded["unreadable"] += 1
+        log_path = REPO_ROOT / "data" / "logs" / "sports" / "unreadable_capture_records.jsonl"
+        try:
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            with open(log_path, "a", encoding="utf-8") as handle:
+                handle.write(json.dumps({
+                    "path": str(path),
+                    "error": str(exc),
+                    "at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+                }) + "\n")
+        except OSError:
+            pass
+        return None
+    if not isinstance(rec, dict):
+        excluded["unreadable"] += 1
+        return None
+    return rec
+
+
 def scan() -> tuple[list[tuple[Path, dict]], Counter]:
     """(eligible accepted WINDOW_CAPTURE records, exclusion counts by record status/location)."""
     root = LC.CAPTURE_DIR
     eligible, excluded = [], Counter()
     for p in sorted((root / "accepted").glob("*/*/*.json")):
-        rec = json.loads(p.read_text(encoding="utf-8"))
+        rec = _load_record(p, excluded)
+        if rec is None:
+            continue
         slot = p.parent.parent.name
         if slot == "checkpoint" and rec.get("status") == C.SCORED_STATUS:
             eligible.append((p, rec))
         else:
             excluded[f"accepted/{slot}:{rec.get('status')}"] += 1
     for p in sorted((root / "attempts").glob("*/*.json")):
-        rec = json.loads(p.read_text(encoding="utf-8"))
+        rec = _load_record(p, excluded)
+        if rec is None:
+            continue
         excluded[f"attempt:{rec.get('status')}"] += 1
     return eligible, excluded
 

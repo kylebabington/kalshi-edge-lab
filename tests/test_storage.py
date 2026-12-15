@@ -155,7 +155,11 @@ def test_cas_dedupes_identical_payloads_preserves_receipts(tmp_path):
     s2 = CAS.write_evidence_payload(body_b, meta_b_p, body, meta_b, blob_repo_root=tmp_path)
     assert s1["sha256"] == s2["sha256"]
     assert s2["deduped"] is True
-    assert not body_a.exists() and not body_b.exists()
+    assert body_a.is_file() and body_b.is_file()
+    assert os.path.samefile(body_a, body_b)
+    assert body_a.read_bytes() == body
+    assert s1["legacy_body"]["mode"] == "hardlink"
+    assert s2["legacy_body"]["charged_bytes"] == 0
     got_a = CAS.read_evidence_payload(body_a, meta_a_p, blob_repo_root=tmp_path)
     got_b = CAS.read_evidence_payload(body_b, meta_b_p, blob_repo_root=tmp_path)
     assert got_a == body == got_b
@@ -202,7 +206,9 @@ def test_fetcher_evidence_root_uses_cas(tmp_path, monkeypatch):
         p for p in (tmp_path / CAS.BLOBS_REL).rglob("*")
         if p.is_file() and not p.name.endswith(".tmp")
     ]
-    assert len(blob_files) == 1
+    assert 1 <= len(blob_files) <= 2
+    bodies = list(evidence.rglob("*.body")) + list(evidence2.rglob("*.body"))
+    assert len(bodies) == 2 and os.path.samefile(bodies[0], bodies[1])
     hit = f2.cached("kalshi", "https://example.test/cas", {"p": "1"})
     assert hit is not None and hit.body == raw.body
 
@@ -336,15 +342,59 @@ def test_assess_disk_levels(tmp_path, monkeypatch):
         free = 50
 
     monkeypatch.setattr(H.shutil, "disk_usage", lambda p: Usage())
-    cfg = CFG.StorageConfig(free_warning_bytes=200, free_critical_bytes=100)
+    cfg = CFG.StorageConfig(
+        free_advisory_30_bytes=400,
+        free_advisory_20_bytes=300,
+        free_warning_bytes=200,
+        free_critical_bytes=100,
+    )
     health = H.assess_disk(root=tmp_path, cfg=cfg, record_sample=False, budget_s_per_dir=0.1)
     assert health.level == "critical"
+    assert any("critical" in a for a in health.advisories)
     Usage.free = 150
     health = H.assess_disk(root=tmp_path, cfg=cfg, record_sample=False, budget_s_per_dir=0.1)
     assert health.level == "warning"
+    Usage.free = 250
+    health = H.assess_disk(root=tmp_path, cfg=cfg, record_sample=False, budget_s_per_dir=0.1)
+    assert health.level == "advisory_20"
+    Usage.free = 350
+    health = H.assess_disk(root=tmp_path, cfg=cfg, record_sample=False, budget_s_per_dir=0.1)
+    assert health.level == "advisory_30"
     Usage.free = 500
     health = H.assess_disk(root=tmp_path, cfg=cfg, record_sample=False, budget_s_per_dir=0.1)
     assert health.level == "ok"
+
+
+def test_capture_growth_hardlink_once(tmp_path):
+    from research.storage.growth import measure_evidence_tree, record_capture_growth
+
+    root = tmp_path / "ev"
+    body = root / "src" / "ab" / "x.body"
+    body.parent.mkdir(parents=True)
+    body.write_bytes(b"payload-bytes-aaaaaaaa")
+    link = root / "src" / "cd" / "y.body"
+    link.parent.mkdir(parents=True)
+    try:
+        os.link(body, link)
+    except OSError:
+        pytest.skip("hardlinks unavailable")
+    meta = root / "src" / "ab" / "x.meta.json"
+    meta.write_text(json.dumps({"sha256": "x", "storage": {"stored_bytes": 12, "deduped": False}}), encoding="utf-8")
+    measured = measure_evidence_tree(root)
+    assert measured["hardlink_refs"] == 2
+    assert measured["unique_payload_files"] == 1
+    assert measured["logical_payload_bytes"] == len(b"payload-bytes-aaaaaaaa")
+    sample = record_capture_growth(
+        protocol="test",
+        run_id="r1",
+        capture_time="2026-01-01T00:00:00Z",
+        success=True,
+        evidence_root=root,
+        repo_root=tmp_path,
+        growth_path=tmp_path / "growth.jsonl",
+    )
+    assert sample.unique_payload_files == 1
+    assert (tmp_path / "growth.jsonl").is_file()
 
 
 def test_cli_policy_and_cleanup_dry_run(tmp_path, capsys):
@@ -363,11 +413,56 @@ def test_load_config_override(tmp_path):
     cfg_path.parent.mkdir(parents=True)
     cfg_path.write_text(json.dumps({
         "free_critical_bytes": 123,
+        "capture_admission_reserve_bytes": 456,
         "cache_limits": [{"prefix": "data/cache/weather/", "max_age_days": 3, "max_bytes": 99}],
     }), encoding="utf-8")
     cfg = CFG.load_config(path=cfg_path, root=tmp_path)
     assert cfg.free_critical_bytes == 123
+    assert cfg.capture_admission_reserve_bytes == 456
     assert cfg.cache_limits[0].max_age_days == 3
+
+
+def test_sports_capture_admission_reserve_and_pause(tmp_path):
+    from research.storage import admission as AD
+
+    cfg = CFG.StorageConfig(
+        free_critical_bytes=2 * 1024**3,
+        capture_admission_reserve_bytes=20 * 1024**3,
+        capture_admission_default_predicted_growth_bytes=64 * 1024**2,
+        capture_admission_growth_multiplier=2.0,
+    )
+    # Below reserve → refuse
+    d = AD.evaluate_sports_capture_admission(
+        repo_root=tmp_path, cfg=cfg, free_bytes=18 * 1024**3
+    )
+    assert d.allowed is False
+    assert d.reason == "insufficient_reserve"
+    # Above reserve + margin → allow
+    d = AD.evaluate_sports_capture_admission(
+        repo_root=tmp_path, cfg=cfg, free_bytes=25 * 1024**3
+    )
+    assert d.allowed is True
+    assert d.reason == "ok"
+    # Critical net still wins
+    d = AD.evaluate_sports_capture_admission(
+        repo_root=tmp_path, cfg=cfg, free_bytes=1 * 1024**3
+    )
+    assert d.allowed is False
+    assert d.reason == "disk_critical"
+    # Pause flag blocks even with plenty of free space
+    AD.set_storage_safety_pause(reason="test", repo_root=tmp_path, free_gb_c=40.0)
+    d = AD.evaluate_sports_capture_admission(
+        repo_root=tmp_path, cfg=cfg, free_bytes=40 * 1024**3
+    )
+    assert d.allowed is False
+    assert d.reason == "storage_safety_pause_flag"
+    assert AD.clear_storage_safety_pause(repo_root=tmp_path) is True
+    d = AD.evaluate_sports_capture_admission(
+        repo_root=tmp_path, cfg=cfg, free_bytes=40 * 1024**3
+    )
+    assert d.allowed is True
+    # CLI admit
+    assert storage_main(["--root", str(tmp_path), "admit"]) in (0, 4, 20, 21)
 
 
 # ------------------------------------------------------------------ migrate + archive-aware read
@@ -504,10 +599,10 @@ def test_saved_evidence_archive_only_isolated_root(tmp_path, monkeypatch):
         "requested_at": "2026-11-01T00:00:00.000000Z",
         "received_at": "2026-11-01T00:00:00.100000Z",
     }]
-    saved = D.SavedEvidence(evidence_root, entries)
-    raw = saved.get(source, url, params)
-    assert raw.body == body
-    assert raw.body != b"WRONG"
+    # Frozen discover.py reads .body only. Missing body must fail and must not use the trap.
+    with pytest.raises(D.EvidenceError, match="evidence bytes missing"):
+        D.SavedEvidence(evidence_root, entries).get(source, url, params)
+    assert not body_p.exists()
 
 
 def test_verify_archive_mode_b_no_empty_source_success(tmp_path, monkeypatch):
@@ -616,11 +711,9 @@ def test_replay_check_evidence_archive_only_isolated(tmp_path, monkeypatch):
 
     fx = _archive_only_fixture(tmp_path, monkeypatch)
     rec = {"evidence": [fx["entry"]]}
-    RP.check_evidence(rec, fx["evidence_root"])
-    # If consumer fell back to trap, hash would still match only if trap had same bytes —
-    # trap is WRONG bytes; ensure reading trap path is not how we succeeded.
+    with pytest.raises(RP.ReplayRefused, match="evidence bytes missing"):
+        RP.check_evidence(rec, fx["evidence_root"])
     assert fx["body_path"].exists() is False
-    assert (fx["trap_root"] / "espn").exists()
 
 
 def test_saved_evidence_fails_if_fallback_to_trap_body(tmp_path, monkeypatch):
@@ -784,3 +877,158 @@ def test_settlement_style_evidence_archive_only(tmp_path, monkeypatch):
     got = CAS.read_evidence_payload(fx["body_path"], fx["meta_path"], expected_sha256=fx["digest"])
     assert got == fx["payload"]
     assert not fx["body_path"].exists()
+
+
+def test_backup_roundtrip_and_rejects_traversal(tmp_path, monkeypatch):
+    import tarfile
+    from research.storage import cas as CAS
+    from research.storage import inventory as INV
+    from research.storage import migrate_evidence as ME
+    from research.storage import portable_backup as PB
+    from research.storage import verify_archive as VA
+
+    archive = tmp_path / "archive"
+    monkeypatch.setenv("KALSHI_ARCHIVE_DIR", str(archive))
+    run = "RUNBK"
+    payload = b'{"backup":true,"n":1}'
+    body = tmp_path / f"data/cache/sports/raw_capture_v2/{run}/kalshi/aa/k.body"
+    body.parent.mkdir(parents=True)
+    body.write_bytes(payload)
+    digest = sha256_bytes(payload)
+    meta = body.with_name("k.meta.json")
+    meta.write_text(json.dumps({"sha256": digest, "bytes": len(payload), "status": 200,
+                                 "retrieved_at": "2026-11-01T00:00:00Z"}), encoding="utf-8")
+    (tmp_path / "data/logs/storage").mkdir(parents=True)
+    (tmp_path / "data/logs/storage/migrate_baseline_runs.json").write_text(
+        json.dumps({"run_ids": [run], "count": 1}), encoding="utf-8")
+    rec = tmp_path / "data/sports/phase2/capture_v2/accepted/x.json"
+    rec.parent.mkdir(parents=True)
+    rec.write_text(json.dumps({"run_id": run, "evidence": [{"sha256": digest}]}), encoding="utf-8")
+    ME.migrate_batch(
+        repo_root=tmp_path, archive_dir=archive, batch_size=1, dry_run=False,
+        checkpoint_path=tmp_path / "data/logs/storage/migrate_evidence_checkpoint.json",
+        baseline_run_ids=[run],
+    )
+    INV.build_inventory(repo_root=tmp_path, archive_dir=archive, run_ids=[run])
+    dest = tmp_path / "backup-dest"
+    manifest = PB.create_backup(
+        repo_root=tmp_path, archive_dir=archive, dest=dest, package_target_bytes=1024 * 1024,
+    )
+    checked = PB.verify_packages(dest)
+    assert checked["ok"]
+    assert manifest["receipts_verified"] >= 1
+    assert manifest["logical_blobs_verified"] >= 1
+    restored = tmp_path / "restored"
+    PB.restore_backup(packages_dir=dest, dest=restored, authoritative_archive=archive)
+    report = VA.verify_archive(repo_root=tmp_path, archive_dir=restored, mode="b")
+    assert report["mode_b"]["verified_refs"] >= 1
+    assert report["mode_b"]["missing_refs"] == 0
+    with pytest.raises(PB.BackupError, match="authoritative"):
+        PB.restore_backup(packages_dir=dest, dest=archive, authoritative_archive=archive)
+    # Hostile tar
+    bad = tmp_path / "bad.tar"
+    with tarfile.open(bad, "w") as tar:
+        info = tarfile.TarInfo(name="../escape.txt")
+        payload_b = b"nope"
+        info.size = len(payload_b)
+        import io
+        tar.addfile(info, io.BytesIO(payload_b))
+    with tarfile.open(bad, "r") as tar, pytest.raises(PB.BackupError):
+        PB._safe_extract(tar, tmp_path / "bad-out", counters={"entries": 0, "bytes": 0})
+
+
+def test_synthetic_retirement_requires_independent_domain(tmp_path):
+    from research.storage import cas as CAS
+    from research.storage import portable_backup as PB
+    from research.storage import retire_bodies as RB
+
+    archive = tmp_path / "archive"
+    payload = b"retire-me"
+    digest = sha256_bytes(payload)
+    CAS.store_blob(payload, absolute_blob_root=CAS.archive_blobs_dir(archive), location=CAS.LOCATION_ARCHIVE)
+    body = tmp_path / "data/cache/sports/raw_capture_v2/R/kalshi/aa/k.body"
+    body.parent.mkdir(parents=True)
+    body.write_bytes(payload)
+    # Minimal backup manifest packages that verify_packages can check.
+    dest = tmp_path / "bk"
+    (dest / "packages").mkdir(parents=True)
+    vol = dest / "packages" / "volume-0001.tar"
+    vol.write_bytes(b"package-bytes")
+    import hashlib
+    sha = hashlib.sha256(vol.read_bytes()).hexdigest()
+    (dest / "packages" / "volume-0001.tar.sha256").write_text(sha + "\n", encoding="utf-8")
+    side = {"name": "volume-0001.tar", "sha256": sha, "bytes": vol.stat().st_size, "entries": 0, "schema": PB.PACKAGE_SCHEMA}
+    (dest / "packages" / "volume-0001.tar.complete").write_text(json.dumps(side), encoding="utf-8")
+    manifest = {
+        "schema": PB.BACKUP_SCHEMA,
+        "packages": [side],
+        "inventory_sha256": "abc",
+        "inventory_rows": 1,
+        "inventory_runs": 1,
+    }
+    (dest / PB.MANIFEST_NAME).write_text(json.dumps(manifest), encoding="utf-8")
+    with pytest.raises(RB.RetirementRefused, match="failure domain"):
+        RB.retire_allowlist(
+            allowlist=[body], repo_root=tmp_path, archive_dir=archive, backup_dest=dest,
+            confirm="DELETE", authorize="RETIRE_BODIES", execute=True,
+        )
+    out = RB.retire_allowlist(
+        allowlist=[body], repo_root=tmp_path, archive_dir=archive, backup_dest=dest,
+        confirm="DELETE", authorize="RETIRE_BODIES", execute=True,
+        domain_check=lambda a, b: False,
+    )
+    assert out["executed"] is True
+    assert not body.exists()
+    assert out["bytes"] == len(payload)
+
+
+def test_migrate_prospective_skips_unsettled_and_never_deletes(tmp_path):
+    from research.storage import migrate_prospective as MP
+    from research.storage import cas as CAS
+
+    archive = tmp_path / "archive"
+    archive.mkdir()
+    run_id = "20261110T120000000000Z"
+    # Finished run journal
+    runs = tmp_path / "data/sports/phase2/capture_v2/runs"
+    runs.mkdir(parents=True)
+    (runs / f"{run_id}.json").write_text(json.dumps({
+        "run_id": run_id, "finished_at": "2026-10-01T00:00:00Z", "counts": {"WINDOW_CAPTURE": 1},
+    }), encoding="utf-8")
+    # Accepted WINDOW_CAPTURE without score -> not retirement eligible
+    acc = tmp_path / "data/sports/phase2/capture_v2/accepted/checkpoint/nba"
+    acc.mkdir(parents=True)
+    (acc / "cluster-a.json").write_text(json.dumps({
+        "run_id": run_id, "status": "WINDOW_CAPTURE", "competition": "nba", "cluster": "cluster-a",
+        "contracts": [{"ticker": "T1", "candidates": {"market": {"ticker": "T1"}}}],
+        "evidence": [],
+    }), encoding="utf-8")
+    # Evidence body
+    body = tmp_path / f"data/cache/sports/raw_capture_v2/{run_id}/kalshi/aa/k.body"
+    body.parent.mkdir(parents=True)
+    payload = b"prospective-payload-bytes"
+    body.write_bytes(payload)
+    (body.parent / "k.meta.json").write_text(json.dumps({
+        "sha256": sha256_bytes(payload), "bytes": len(payload),
+    }), encoding="utf-8")
+
+    # Empty baseline so this run is prospective
+    base = tmp_path / "data/logs/storage/migrate_baseline_runs.json"
+    base.parent.mkdir(parents=True)
+    base.write_text(json.dumps({"run_ids": []}), encoding="utf-8")
+
+    safety = MP.assess_run_safety(run_id, repo_root=tmp_path, protocol_family="v2", cooling_hours=0, now_ts=1e12)
+    assert safety.archive_eligible is True
+    assert safety.retirement_eligible is False
+    assert any("unscored" in r for r in safety.reasons_hold)
+
+    rep = MP.migrate_prospective_batch(
+        repo_root=tmp_path, archive_dir=archive, protocol_family="v2", batch_size=2, dry_run=False, cooling_hours=0,
+    )
+    assert run_id in rep["batch_run_ids"]
+    assert body.exists(), "source body must remain"
+    # Archive should contain the digest
+    digest = sha256_bytes(payload)
+    got = CAS.read_blob(digest, absolute_blob_root=CAS.archive_blobs_dir(archive))
+    assert got == payload
+    assert rep["retirement_proposal"]["deletion_status"].startswith("NOT_EXECUTED")

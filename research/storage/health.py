@@ -40,7 +40,10 @@ class DiskHealth:
     used_bytes: int = 0
     free_bytes: int = 0
     free_gb: float = 0.0
-    level: str = "ok"  # ok | warning | critical
+    level: str = "ok"  # ok | advisory_30 | advisory_20 | warning | critical
+    advisories: list[str] = field(default_factory=list)
+    advisory_30_bytes: int = 0
+    advisory_20_bytes: int = 0
     warning_bytes: int = 0
     critical_bytes: int = 0
     estimated_growth_bytes_per_day: float | None = None
@@ -137,11 +140,8 @@ def assess_disk(
         except OSError:
             pass
     usage = shutil.disk_usage(str(root))
-    level = "ok"
-    if usage.free <= cfg.free_critical_bytes:
-        level = "critical"
-    elif usage.free <= cfg.free_warning_bytes:
-        level = "warning"
+    from .growth import disk_advisories
+    level, advisories = disk_advisories(usage.free, cfg)
 
     cache_sizes: list[DirSize] = []
     imm: list[DirSize] = []
@@ -171,13 +171,17 @@ def assess_disk(
     if growth is not None and growth > 0:
         headroom = max(0, usage.free - cfg.free_warning_bytes)
         days_to_warning = round(headroom / growth, 2)
-    recs: list[str] = []
+    recs: list[str] = list(advisories)
     if level == "critical":
         recs.append("Free space is at or below the critical threshold; pause non-essential work and run "
                     "`python -m research.storage.run cleanup` (dry-run) then confirm DELETE only for "
-                    "reconstructable caches / temp files.")
+                    "reconstructable caches / temp files. Critical capture protection remains active.")
     elif level == "warning":
-        recs.append("Free space is below the warning threshold; plan a dry-run cleanup of HTTP caches.")
+        recs.append("Free space is below the 10 GiB warning threshold; plan a dry-run cleanup of HTTP caches.")
+    elif level == "advisory_20":
+        recs.append("Free space is below the 20 GiB advisory; prefer CAS capture and archive migration.")
+    elif level == "advisory_30":
+        recs.append("Free space is below the 30 GiB advisory; monitor capture growth telemetry.")
     if days_to_warning is not None and days_to_warning < 7:
         recs.append(
             f"Estimated {days_to_warning} day(s) until warning threshold at current growth; "
@@ -198,6 +202,9 @@ def assess_disk(
         free_bytes=usage.free,
         free_gb=round(usage.free / (1024 ** 3), 3),
         level=level,
+        advisories=advisories,
+        advisory_30_bytes=cfg.free_advisory_30_bytes,
+        advisory_20_bytes=cfg.free_advisory_20_bytes,
         warning_bytes=cfg.free_warning_bytes,
         critical_bytes=cfg.free_critical_bytes,
         estimated_growth_bytes_per_day=None if growth is None else round(growth, 1),

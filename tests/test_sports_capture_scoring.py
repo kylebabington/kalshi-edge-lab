@@ -345,6 +345,28 @@ def test_settlement_evidence_corruption_detected(score_env):
     assert SC.verify_scores(lambda m: None) == 1
 
 
+def test_empty_failed_attempt_is_unreadable_and_not_scored(tmp_path, monkeypatch):
+    root = tmp_path / "capture_v2"
+    empty = root / "attempts" / "RUN1" / "k_game___competition__FAILED_ATTEMPT.json"
+    empty.parent.mkdir(parents=True)
+    empty.write_bytes(b"")
+    kept = root / "accepted" / "checkpoint" / "comp" / "keep.json"
+    kept.parent.mkdir(parents=True)
+    kept.write_text(json.dumps({"status": "NOT_A_SCORE", "record_sha256": "abc"}), encoding="utf-8")
+    monkeypatch.setattr(LC, "CAPTURE_DIR", root)
+    monkeypatch.setattr(SC, "REPO_ROOT", tmp_path)
+    before = list((tmp_path / "data/sports/phase2").rglob("*.json")) if (tmp_path / "data/sports").exists() else []
+    eligible, excluded = SC.scan()
+    assert eligible == []
+    assert excluded["unreadable"] == 1
+    assert excluded["accepted/checkpoint:NOT_A_SCORE"] == 1
+    log = tmp_path / "data" / "logs" / "sports" / "unreadable_capture_records.jsonl"
+    text = log.read_text(encoding="utf-8")
+    assert "FAILED_ATTEMPT" in text
+    assert kept.read_text(encoding="utf-8").startswith("{")
+    assert before == []
+
+
 def test_report_runs_on_synthetic_scores(score_env, monkeypatch, tmp_path):
     env = score_env
     _settle(env, FINAL)
