@@ -43,6 +43,14 @@ Resumable C: `raw_capture_v2` body census vs D: CAS/archive digests. Among 206,1
 
 CLI: `python -m research.storage.du1b1_eligibility --authorize-analytical-pilot AUTHORIZE_ANALYTICAL_PILOT`.
 
+## Related: DU-1B.2 retirement readiness (2026-12-15) — PASS
+
+Report: [du1b2_readiness_2026-12-15.md](du1b2_readiness_2026-12-15.md).
+
+Priority cohort ~22.51 GiB on C: fully reconstructed from D: CAS (65,889/65,889 digests). Status: `TECHNICALLY_VERIFIED_PENDING_BACKUP_AND_AUTHORIZATION`. Not eligible under current policy until independent backup + operator auth. No retirement executed.
+
+CLI: `python -m research.storage.du1b2_readiness --authorize-analytical-pilot AUTHORIZE_ANALYTICAL_PILOT`.
+
 ## Why this exists
 
 The 2026-11-02 sports integrity audit showed that treating sha256-pinned capture bodies under `data/cache/sports/raw_capture_v2/` as a disposable HTTP cache destroyed irreplaceable evidence (Oct 23–29 unrestorable). Disk exhaustion also interrupted collectors. This policy separates **immutable evidence** from **reconstructable caches** and makes cleanup refuse the former by default.
