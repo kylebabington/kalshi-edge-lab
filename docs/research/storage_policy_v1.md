@@ -51,6 +51,32 @@ Priority cohort ~22.51 GiB on C: fully reconstructed from D: CAS (65,889/65,889 
 
 CLI: `python -m research.storage.du1b2_readiness --authorize-analytical-pilot AUTHORIZE_ANALYTICAL_PILOT`.
 
+## Related: DU-1B.3 bounded independent recovery on C: (2026-12-15) — operator exception
+
+Report: [du1b3_independent_backup_2026-12-15.md](du1b3_independent_backup_2026-12-15.md).
+
+**Narrow exception only.** The operator authorized one compressed, immutable, independently recoverable backup of the exact verified DU-1B.2 priority cohort on C:, as an exception to the D:-only bulk-storage architecture.
+
+| Rule | Value |
+|---|---|
+| Authorized purpose | Independent recovery package for sealed cohort `du1b2_priority_target_20gib` |
+| Permitted backup root | `C:\KalshiRecovery\du1b2_priority_20gib\<run_id>\` only |
+| Approved cohort | DU-1B.2 priority target + seed manifests (exact checksums) |
+| Maximum allocation | **3 GiB** physically allocated under the recovery namespace |
+| Preferred footprint | ~measured unique compressed CAS (~1.31 GiB) + essential recovery metadata |
+| Authorization | Invocation-scoped `AUTHORIZE_DU1B3_BOUNDED_RECOVERY` only — **not** persisted |
+| Physical independence | Required (`VERIFIED` distinct physical disks for C: and D:) |
+| Automatic growth | **Forbidden** |
+| Collector authorization | **Not** granted by this exception |
+| Unrelated bulk C: writes | **Still prohibited** (historical `portable_backup` C: staging refusal preserved) |
+| Retirement authorization | **Still false** — backup success does not authorize deletion |
+| Monitoring | Enforce C: ≥75 GiB operating reserve, D: ≥50 GiB reserve, 3 GiB package ceiling |
+| Recovery verification | Package checksums + full logical reconstruction from package only (no D: CAS fallback) |
+
+This exception does **not** authorize general C: bulk writes, collector output on C:, raw capture storage on C:, analytical warehouse storage on C:, unbounded scratch on C:, general-purpose archive creation on C:, or additional backup cohorts without separate approval.
+
+CLI: `python -m research.storage.du1b3_backup --authorize AUTHORIZE_DU1B3_BOUNDED_RECOVERY`.
+
 ## Why this exists
 
 The 2026-11-02 sports integrity audit showed that treating sha256-pinned capture bodies under `data/cache/sports/raw_capture_v2/` as a disposable HTTP cache destroyed irreplaceable evidence (Oct 23–29 unrestorable). Disk exhaustion also interrupted collectors. This policy separates **immutable evidence** from **reconstructable caches** and makes cleanup refuse the former by default.
