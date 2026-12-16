@@ -41,6 +41,7 @@ from research.storage.config import StorageConfig, load_config
 from research.storage.du1b3 import (
     DU1B2_ARTIFACT_ROOT,
     EXPECTED_D_SERIAL,
+    EXPECTED_PRIORITY_MANIFEST_SHA256,
     EXPECTED_SEED_MANIFEST_SHA256,
     PACKAGE_SCHEMA,
 )
@@ -775,6 +776,8 @@ def revalidate_independent_backup(
     seed_digests: set[str],
     seed_source_paths: set[str],
     expected_seed_manifest_sha256: str,
+    expected_priority_manifest_sha256: str | None = None,
+    seed_source_digests: dict[str, str] | None = None,
     physical: PhysicalIndependence,
     probes: RetireProbes | None = None,
 ) -> dict[str, Any]:
@@ -821,6 +824,12 @@ def revalidate_independent_backup(
 
     if str(manifest.get("seed_manifest_sha256") or "").lower() != expected_seed_manifest_sha256.lower():
         problems.append("package_manifest_seed_sha_mismatch")
+    if expected_priority_manifest_sha256 is not None:
+        if (
+            str(manifest.get("cohort_manifest_sha256") or "").lower()
+            != expected_priority_manifest_sha256.lower()
+        ):
+            problems.append("package_manifest_priority_sha_mismatch")
 
     complete_path = pkg_root / "RECOVERY_COMPLETE.json"
     if not complete_path.is_file():
@@ -847,9 +856,18 @@ def revalidate_independent_backup(
 
     # Confirm all seed source mappings are present in the priority manifest copy.
     pkg_pri_path = pkg_root / "cohort_manifests" / "du1b2_priority_target_20gib.manifest.jsonl"
+    if expected_priority_manifest_sha256 is not None and pkg_pri_path.is_file():
+        if sha_file(pkg_pri_path).lower() != expected_priority_manifest_sha256.lower():
+            problems.append("package_priority_manifest_copy_sha_mismatch")
     covered_mappings = 0
+    mapping_digest_mismatches = 0
     if pkg_pri_path.is_file():
         want = {_norm_key(os.path.normpath(p)) for p in seed_source_paths}
+        want_digests = (
+            {_norm_key(os.path.normpath(k)): str(v).lower() for k, v in seed_source_digests.items()}
+            if seed_source_digests
+            else None
+        )
         found_map: set[str] = set()
         with pkg_pri_path.open(encoding="utf-8") as handle:
             for line in handle:
@@ -861,9 +879,15 @@ def revalidate_independent_backup(
                     nk = _norm_key(os.path.normpath(sp))
                     if nk in want:
                         found_map.add(nk)
+                        if want_digests is not None:
+                            got_d = str(row.get("expected_source_digest") or "").lower()
+                            if got_d != want_digests.get(nk):
+                                mapping_digest_mismatches += 1
         covered_mappings = len(found_map)
         if covered_mappings != len(want):
             problems.append(f"missing_seed_source_mappings_in_backup: {len(want) - covered_mappings}")
+        if mapping_digest_mismatches:
+            problems.append(f"backup_source_mapping_digest_mismatch: {mapping_digest_mismatches}")
 
     pkg_level = verify_package_level(pkg_root)
     if not pkg_level.get("ok"):
@@ -1258,8 +1282,11 @@ def execute_seed_retirement(
     confirm: str | None = None,
     execute: bool = False,
     batch_id: str = RETIRE_BATCH_ID,
+    expected_batch_id: str | None = None,
     manifest_sha256: str = EXPECTED_SEED_MANIFEST_SHA256,
     expected_manifest_sha256: str = EXPECTED_SEED_MANIFEST_SHA256,
+    package_seed_manifest_sha256: str | None = None,
+    package_priority_manifest_sha256: str | None = None,
     manifest_path: Path | None = None,
     expected_count: int = RETIRE_EXPECTED_COUNT,
     artifact_root: Path = Path(DU1B2_ARTIFACT_ROOT),
@@ -1270,6 +1297,7 @@ def execute_seed_retirement(
     repo_root: Path = REPO_ROOT,
     evidence_root: Path | None = None,
     capture_dir: Path | None = None,
+    prospective_snapshot_dir: Path | None = None,
     lock_path: Path | None = None,
     expected_d_serial: int = EXPECTED_D_SERIAL,
     expected_c_anchor: str = "C:\\",
@@ -1282,12 +1310,13 @@ def execute_seed_retirement(
 ) -> dict[str, Any]:
     """Run complete preflight and (only if ``execute=True`` and preflight PASS) retire seed."""
     probes = probes or RetireProbes()
+    exp_batch = RETIRE_BATCH_ID if expected_batch_id is None else expected_batch_id
     auth = validate_authorization(
         token=authorize_token,
         confirm=confirm,
         batch_id=batch_id,
         manifest_sha256=manifest_sha256,
-        expected_batch_id=RETIRE_BATCH_ID,
+        expected_batch_id=exp_batch,
         expected_manifest_sha256=expected_manifest_sha256,
         expected_count=expected_count,
         execute=execute,
@@ -1365,12 +1394,24 @@ def execute_seed_retirement(
             cas_refs = cas_res.pop("refs")
             if not cas_res["ok"]:
                 blockers.append("authoritative_cas_revalidation_failed")
+            pkg_seed_sha = (
+                package_seed_manifest_sha256
+                if package_seed_manifest_sha256 is not None
+                else (auth.manifest_sha256 if auth.batch_id == RETIRE_BATCH_ID else EXPECTED_SEED_MANIFEST_SHA256)
+            )
+            pkg_pri_sha = (
+                package_priority_manifest_sha256
+                if package_priority_manifest_sha256 is not None
+                else (None if auth.batch_id == RETIRE_BATCH_ID else EXPECTED_PRIORITY_MANIFEST_SHA256)
+            )
             bk_res = revalidate_independent_backup(
                 Path(package_root),
                 archive_dir=Path(archive_dir),
                 seed_digests=unique_digests,
                 seed_source_paths={e["canonical_path"] for e in entries},
-                expected_seed_manifest_sha256=auth.manifest_sha256,
+                seed_source_digests={e["canonical_path"]: e["expected_source_digest"] for e in entries},
+                expected_seed_manifest_sha256=pkg_seed_sha,
+                expected_priority_manifest_sha256=pkg_pri_sha,
                 physical=physical,
                 probes=probes,
             )
@@ -1382,6 +1423,7 @@ def execute_seed_retirement(
                 repo_root=Path(repo_root),
                 evidence_root=ev_root,
                 capture_dir=capture_dir,
+                prospective_snapshot_dir=prospective_snapshot_dir,
                 archive_blobs_root=archive_blobs_dir(Path(archive_dir)),
                 scratch_dir=scratch_dir,
                 max_samples=8,

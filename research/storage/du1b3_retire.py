@@ -14,7 +14,11 @@ import json
 import sys
 from pathlib import Path
 
-from research.storage.du1b3 import DU1B2_ARTIFACT_ROOT, EXPECTED_SEED_MANIFEST_SHA256
+from research.storage.du1b3 import (
+    DU1B2_ARTIFACT_ROOT,
+    EXPECTED_PRIORITY_MANIFEST_SHA256,
+    EXPECTED_SEED_MANIFEST_SHA256,
+)
 from research.storage.du1b3.retire import (
     DEFAULT_ARCHIVE_DIR,
     DEFAULT_MAX_SUB_BATCH,
@@ -27,12 +31,20 @@ from research.storage.du1b3.retire import (
 )
 from research.storage.retire_bodies import RetirementRefused
 
+# Only manifests explicitly authorized by operator approval may pass ``--execute``.
+# Derived DU-1B.3C.1 manifests are NOT implicitly authorized here; they may only
+# run non-destructive preflight until a separate operator authorization adds them.
+AUTHORIZED_EXECUTION_MANIFESTS: frozenset[tuple[str, str, int]] = frozenset(
+    {(RETIRE_BATCH_ID, EXPECTED_SEED_MANIFEST_SHA256.lower(), RETIRE_EXPECTED_COUNT)}
+)
+
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="DU-1B.3C controlled seed evidence retirement")
     parser.add_argument("--authorize", required=True, help=f"Invocation token ({RETIRE_AUTH_TOKEN})")
     parser.add_argument("--batch-id", default=RETIRE_BATCH_ID)
     parser.add_argument("--manifest-sha256", required=True, help="Exact sealed manifest SHA-256")
+    parser.add_argument("--manifest-path", default=None, help="Explicit sealed derived manifest JSONL path (preflight-only unless authorized)")
     parser.add_argument("--expected-count", type=int, default=RETIRE_EXPECTED_COUNT)
     parser.add_argument("--artifact-root", default=DU1B2_ARTIFACT_ROOT)
     parser.add_argument("--package-root", default=str(DEFAULT_PACKAGE_ROOT))
@@ -45,7 +57,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--no-recovery-demo", action="store_true")
     args = parser.parse_args(argv)
 
-    if args.expected_count != RETIRE_EXPECTED_COUNT:
+    derived_mode = args.manifest_path is not None
+    if not derived_mode and args.expected_count != RETIRE_EXPECTED_COUNT:
         print(
             json.dumps(
                 {
@@ -58,15 +71,42 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 2
 
+    if derived_mode and args.expected_count <= 0:
+        print(
+            json.dumps({"overall": "REFUSED", "reason": f"invalid_expected_count: {args.expected_count}"}),
+            file=sys.stderr,
+            flush=True,
+        )
+        return 2
+
+    if args.execute:
+        key = (args.batch_id, str(args.manifest_sha256).lower(), int(args.expected_count))
+        if key not in AUTHORIZED_EXECUTION_MANIFESTS:
+            print(
+                json.dumps(
+                    {
+                        "overall": "REFUSED",
+                        "reason": f"manifest_not_authorized_for_execute: batch_id={args.batch_id!r}",
+                    }
+                ),
+                file=sys.stderr,
+                flush=True,
+            )
+            return 2
+
     try:
         report = execute_seed_retirement(
             authorize_token=args.authorize,
             confirm=args.confirm,
             execute=bool(args.execute),
             batch_id=args.batch_id,
+            expected_batch_id=args.batch_id if derived_mode else RETIRE_BATCH_ID,
             manifest_sha256=args.manifest_sha256,
-            expected_manifest_sha256=EXPECTED_SEED_MANIFEST_SHA256,
-            expected_count=RETIRE_EXPECTED_COUNT,
+            expected_manifest_sha256=args.manifest_sha256 if derived_mode else EXPECTED_SEED_MANIFEST_SHA256,
+            package_seed_manifest_sha256=EXPECTED_SEED_MANIFEST_SHA256,
+            package_priority_manifest_sha256=EXPECTED_PRIORITY_MANIFEST_SHA256 if derived_mode else None,
+            manifest_path=Path(args.manifest_path) if derived_mode else None,
+            expected_count=int(args.expected_count) if derived_mode else RETIRE_EXPECTED_COUNT,
             artifact_root=Path(args.artifact_root),
             package_root=Path(args.package_root),
             archive_dir=Path(args.archive_dir),
