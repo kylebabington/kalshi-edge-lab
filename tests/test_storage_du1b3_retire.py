@@ -13,15 +13,17 @@ import hashlib
 import json
 import os
 import tarfile
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 
 from research.sports.core import Fetcher, request_key
 from research.storage.cas import archive_blobs_dir, read_evidence_payload, store_blob
 from research.storage.config import StorageConfig, load_config
-from research.storage.du1b3 import PACKAGE_SCHEMA, PACKAGE_VOLUME_SCHEMA
+from research.storage.du1b3 import PACKAGE_SCHEMA, PACKAGE_VOLUME_SCHEMA, retire as retire_mod
 from research.storage.du1b3.package import MANIFEST_NAME, MEMBERSHIP_NAME
 from research.storage.du1b3.physical import PhysicalIndependence
 from research.storage.du1b3.retire import (
@@ -239,7 +241,7 @@ def _build_fixture(tmp_path: Path, *, n: int = 3, add_extra_unmanifested: bool =
     }
 
 
-def _run(fx: dict[str, Any], **overrides: Any) -> dict[str, Any]:
+def _run(fx: dict[str, Any], *, allow_in_test: bool = True, **overrides: Any) -> dict[str, Any]:
     kwargs: dict[str, Any] = dict(
         authorize_token=RETIRE_AUTH_TOKEN,
         confirm=DELETE_TOKEN,
@@ -264,7 +266,17 @@ def _run(fx: dict[str, Any], **overrides: Any) -> dict[str, Any]:
         probes=fx["probes"],
     )
     kwargs.update(overrides)
-    return execute_seed_retirement(**kwargs)
+    ctx = (
+        patch.object(
+            retire_mod,
+            "AUTHORIZED_EXECUTION_MANIFESTS",
+            frozenset({(kwargs["batch_id"], str(kwargs["manifest_sha256"]).lower(), int(kwargs["expected_count"]))}),
+        )
+        if allow_in_test and kwargs.get("execute")
+        else nullcontext()
+    )
+    with ctx:
+        return execute_seed_retirement(**kwargs)
 
 
 def test_default_non_destructive_and_exact_checksum(tmp_path: Path):
@@ -577,5 +589,125 @@ def test_default_active_processes_does_not_self_match():
         for p in procs
         if isinstance(p, dict)
     )
+
+
+def test_authorization_boundary_enforced_at_cli_and_engine(tmp_path: Path):
+    from research.storage import du1b3_retire as cli_mod
+
+    seed_tuple = (
+        "du1b3c1_unreferenced_seed",
+        "46e3148b0a086156d7c37cc60c0381711486b5ebc8933e4ec1c2f340a8e3aae0",
+        863,
+    )
+    # CLI and engine share the exact same allowlist set, currently closed (empty)
+    # after DU-1B.3C.2 completed and closed du1b3c1_unreferenced_seed.
+    assert cli_mod.AUTHORIZED_EXECUTION_MANIFESTS == retire_mod.AUTHORIZED_EXECUTION_MANIFESTS
+    assert retire_mod.AUTHORIZED_EXECUTION_MANIFESTS == frozenset()
+    assert any(
+        (c["batch_id"], c["manifest_sha256"], c["expected_count"]) == seed_tuple
+        and c["status"] == "COMPLETED_AND_CLOSED"
+        for c in retire_mod.COMPLETED_EXECUTION_MANIFESTS
+    )
+
+    fx = _build_fixture(tmp_path, n=2)
+    dummy_manifest = str(fx["seed_path"])
+
+    disallowed = [
+        # Completed and closed DU-1B.3C.2 seed (must not remain executable fresh)
+        seed_tuple,
+        # Original blocked 1,234-file seed
+        ("du1b2_seed_initial", "55e11d5968d750cda249c8505736a04df537aaeb31933c1b21f8aefbf9f5253b", 1234),
+        # Full unreferenced priority cohort
+        ("du1b3c1_unreferenced_priority", "e18fa9bcf53a4ad1f161ee877b58e5eb9e546c440945abcf411ef441ec6e908e", 80719),
+        # Remaining unreferenced priority cohort
+        ("du1b3c1_unreferenced_priority_remaining", "a924d9b954ccf2b01c6fd2ce3d37314158820e638a5cc8e62395ca890c15d972", 79856),
+        # Wrong checksum for authorized seed
+        ("du1b3c1_unreferenced_seed", "0" * 64, 863),
+        # Wrong file counts for authorized seed
+        ("du1b3c1_unreferenced_seed", seed_tuple[1], 862),
+        ("du1b3c1_unreferenced_seed", seed_tuple[1], 864),
+        ("du1b3c1_unreferenced_seed", seed_tuple[1], 0),
+        # Synthetic manifest not in allowlist
+        (RETIRE_BATCH_ID, fx["seed_sha"], len(fx["rows"])),
+    ]
+    for bid, sha, cnt in disallowed:
+        rc = cli_mod.main(
+            [
+                "--authorize",
+                RETIRE_AUTH_TOKEN,
+                "--batch-id",
+                bid,
+                "--manifest-path",
+                dummy_manifest,
+                "--manifest-sha256",
+                sha,
+                "--expected-count",
+                str(cnt),
+                "--execute",
+                "--confirm",
+                "DELETE",
+            ]
+        )
+        assert rc == 2, f"CLI should refuse {(bid, sha, cnt)}"
+        # Direct engine call passing matching expected_* MUST NOT bypass allowlist.
+        with pytest.raises(RetirementRefused):
+            _run(
+                fx,
+                allow_in_test=False,
+                execute=True,
+                batch_id=bid,
+                expected_batch_id=bid,
+                manifest_sha256=sha,
+                expected_manifest_sha256=sha,
+                expected_count=cnt,
+            )
+
+    # max_sub_batch > 100 refused when execute=True (CLI and direct engine).
+    with pytest.raises(RetirementRefused, match="max_sub_batch_out_of_range"):
+        _run(fx, execute=True, max_sub_batch=101)
+    assert (
+        cli_mod.main(
+            [
+                "--authorize",
+                RETIRE_AUTH_TOKEN,
+                "--batch-id",
+                seed_tuple[0],
+                "--manifest-path",
+                dummy_manifest,
+                "--manifest-sha256",
+                seed_tuple[1],
+                "--expected-count",
+                str(seed_tuple[2]),
+                "--max-sub-batch",
+                "101",
+                "--execute",
+                "--confirm",
+                "DELETE",
+            ]
+        )
+        == 2
+    )
+
+    # Non-destructive preflight remains allowed on non-allowlisted manifests.
+    pf = _run(fx, allow_in_test=False, execute=False, confirm=None)
+    assert pf["overall"] == "PREFLIGHT_PASS_NO_EXECUTE"
+    assert all(b.is_file() for b in fx["bodies"])
+
+    # Exact allowlisted synthetic tuple succeeds and preserves metadata + extra body.
+    ok = _run(fx, allow_in_test=True, execute=True)
+    assert ok["overall"] == "PASS"
+    assert ok["retired_count"] == 2
+    assert ok["before_execute_free"]["c_free_bytes"] == 100 * 1024**3
+    assert ok["after_execute_free"]["c_free_bytes"] == 100 * 1024**3
+    assert all(not b.exists() for b in fx["bodies"])
+    assert all(m.is_file() for m in fx["metas"])
+    assert fx["extra_body"].is_file()
+
+    # Non-destructive ledger inspection/re-check remains available even with empty allowlist.
+    post_pf = _run(fx, allow_in_test=False, execute=False, confirm=None, prior_ledger_path=Path(ok["ledger_path"]))
+    assert post_pf["overall"] == "PREFLIGHT_PASS_NO_EXECUTE"
+    assert post_pf["retired_count"] == 2
+    assert post_pf["unattempted_count"] == 0
+
 
 

@@ -19,7 +19,10 @@ from research.storage.du1b3 import (
     EXPECTED_PRIORITY_MANIFEST_SHA256,
     EXPECTED_SEED_MANIFEST_SHA256,
 )
+from research.storage.du1b3 import retire as _retire_mod
 from research.storage.du1b3.retire import (
+    AUTHORIZED_EXECUTION_MANIFESTS,
+    COMPLETED_EXECUTION_MANIFESTS,
     DEFAULT_ARCHIVE_DIR,
     DEFAULT_MAX_SUB_BATCH,
     DEFAULT_PACKAGE_ROOT,
@@ -30,13 +33,6 @@ from research.storage.du1b3.retire import (
     execute_seed_retirement,
 )
 from research.storage.retire_bodies import RetirementRefused
-
-# Only manifests explicitly authorized by operator approval may pass ``--execute``.
-# Derived DU-1B.3C.1 manifests are NOT implicitly authorized here; they may only
-# run non-destructive preflight until a separate operator authorization adds them.
-AUTHORIZED_EXECUTION_MANIFESTS: frozenset[tuple[str, str, int]] = frozenset(
-    {(RETIRE_BATCH_ID, EXPECTED_SEED_MANIFEST_SHA256.lower(), RETIRE_EXPECTED_COUNT)}
-)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -81,12 +77,24 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.execute:
         key = (args.batch_id, str(args.manifest_sha256).lower(), int(args.expected_count))
-        if key not in AUTHORIZED_EXECUTION_MANIFESTS:
+        if key not in AUTHORIZED_EXECUTION_MANIFESTS or key not in _retire_mod.AUTHORIZED_EXECUTION_MANIFESTS:
             print(
                 json.dumps(
                     {
                         "overall": "REFUSED",
                         "reason": f"manifest_not_authorized_for_execute: batch_id={args.batch_id!r}",
+                    }
+                ),
+                file=sys.stderr,
+                flush=True,
+            )
+            return 2
+        if int(args.max_sub_batch) < 1 or int(args.max_sub_batch) > DEFAULT_MAX_SUB_BATCH:
+            print(
+                json.dumps(
+                    {
+                        "overall": "REFUSED",
+                        "reason": f"max_sub_batch_out_of_range: got={args.max_sub_batch} allowed=1..{DEFAULT_MAX_SUB_BATCH}",
                     }
                 ),
                 file=sys.stderr,
@@ -137,7 +145,11 @@ def main(argv: list[str] | None = None) -> int:
             "logical_bytes_retired",
             "allocated_bytes_retired",
             "before_free",
+            "before_execute_free",
+            "after_execute_free",
             "after_free",
+            "observed_execute_c_free_change_bytes",
+            "observed_c_free_change_bytes",
             "output_dir",
             "preflight_report_path",
             "ledger_path",

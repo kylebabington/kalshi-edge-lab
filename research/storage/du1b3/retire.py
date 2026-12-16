@@ -39,6 +39,7 @@ from research.storage.analytical.measure import allocated_bytes
 from research.storage.cas import archive_blobs_dir, blob_paths, read_evidence_payload
 from research.storage.config import StorageConfig, load_config
 from research.storage.du1b3 import (
+    D_RESERVE,
     DU1B2_ARTIFACT_ROOT,
     EXPECTED_D_SERIAL,
     EXPECTED_PRIORITY_MANIFEST_SHA256,
@@ -75,6 +76,33 @@ DEFAULT_RETIREMENT_ROOT = Path(r"D:\kalshi-edge-lab-data\warehouse\du1b3_retirem
 DEFAULT_PACKAGE_ROOT = Path(r"C:\KalshiRecovery\du1b2_priority_20gib\20261215T221912Z")
 DEFAULT_ARCHIVE_DIR = Path(r"D:\kalshi-archive")
 DEFAULT_MAX_SUB_BATCH = 100
+
+# Single source of truth for manifests currently authorized for destructive
+# execution: exact (batch_id, manifest_sha256_lower, expected_count) tuples.
+# Enforced identically by both the CLI (du1b3_retire.py) and the retirement
+# engine (validate_authorization / execute_seed_retirement) so direct engine
+# calls cannot bypass the allowlist by passing arbitrary expected_* values.
+# Currently empty: du1b3c1_unreferenced_seed completed 863/863 in DU-1B.3C.2
+# (run 20261216T193116Z) and its authorization was closed. No replacement
+# manifest or remaining-priority cohort is authorized without separate approval.
+AUTHORIZED_EXECUTION_MANIFESTS: frozenset[tuple[str, str, int]] = frozenset()
+
+# Read-only historical registry of completed/closed seed retirement authorizations.
+# Membership here does NOT authorize fresh destructive execution.
+COMPLETED_EXECUTION_MANIFESTS: tuple[dict[str, Any], ...] = (
+    {
+        "batch_id": "du1b3c1_unreferenced_seed",
+        "manifest_sha256": "46e3148b0a086156d7c37cc60c0381711486b5ebc8933e4ec1c2f340a8e3aae0",
+        "expected_count": 863,
+        "run_id": "20261216T193116Z",
+        "retired_count": 863,
+        "failed_count": 0,
+        "unattempted_count": 0,
+        "ledger_path": r"D:\kalshi-edge-lab-data\warehouse\du1b3_retirement\20261216T193116Z\retirement_ledger.jsonl",
+        "ledger_sha256": "3aba7e3e642e367de68f5eb7dad818368a4fc7040b6fe8002354c016f15b4b11",
+        "status": "COMPLETED_AND_CLOSED",
+    },
+)
 _HEX64 = re.compile(r"^[0-9a-f]{64}$")
 _WILDCARDS = set("*?[]")
 _FORBIDDEN_PATH_TOKENS = (
@@ -228,8 +256,14 @@ def validate_authorization(
         raise RetirementRefused(
             f"manifest_sha256_mismatch: got={manifest_sha256!r} expected={expected_manifest_sha256!r}"
         )
-    if execute and confirm != DELETE_TOKEN:
-        raise RetirementRefused("confirm_token_DELETE_required_for_execute")
+    if execute:
+        if confirm != DELETE_TOKEN:
+            raise RetirementRefused("confirm_token_DELETE_required_for_execute")
+        if int(expected_count) <= 0:
+            raise RetirementRefused(f"invalid_expected_count: {expected_count}")
+        key = (batch_id, str(manifest_sha256).lower(), int(expected_count))
+        if key not in AUTHORIZED_EXECUTION_MANIFESTS:
+            raise RetirementRefused(f"manifest_not_authorized_for_execute: batch_id={batch_id!r}")
     return RetirementAuthorization(
         token=token,
         batch_id=batch_id,
@@ -1067,6 +1101,8 @@ def _policy_gate_problems(baseline: dict[str, Any]) -> list[str]:
         state = str(task.get("State") or "")
         if tname in KALSHI_TASK_NAMES and state.lower() != "disabled":
             problems.append(f"scheduled_task_not_disabled: {tname}={state}")
+    if baseline.get("d_free_bytes", 0) < D_RESERVE:
+        problems.append("d_below_reserve")
     return problems
 
 
@@ -1321,6 +1357,10 @@ def execute_seed_retirement(
         expected_count=expected_count,
         execute=execute,
     )
+    if execute and (int(max_sub_batch) < 1 or int(max_sub_batch) > DEFAULT_MAX_SUB_BATCH):
+        raise RetirementRefused(
+            f"max_sub_batch_out_of_range: got={max_sub_batch} allowed=1..{DEFAULT_MAX_SUB_BATCH}"
+        )
 
     mpath = Path(manifest_path) if manifest_path is not None else (
         Path(artifact_root) / "manifests" / f"{batch_id}.manifest.jsonl"
@@ -1383,6 +1423,8 @@ def execute_seed_retirement(
             needs_reconcile = src_res.pop("needs_reconcile")
             if not src_res["ok"]:
                 blockers.append("source_revalidation_failed")
+            if execute and src_res.get("hardlink_entries_nlink_gt_1", 0) > 0:
+                blockers.append("hardlink_ambiguity_present")
             unique_digests = {e["expected_source_digest"] for e in entries}
             cas_res = revalidate_authoritative_cas(
                 unique_digests,
@@ -1540,6 +1582,8 @@ def execute_seed_retirement(
             reconciled_n += 1
 
         ev_root_res = ev_root.resolve()
+        before_exec_c = probes.free_bytes_fn(ev_root_res)
+        before_exec_d = probes.free_bytes_fn(archive_dir)
         retired_this_run = 0
         failed_n = 0
         logical_retired = 0
@@ -1685,6 +1729,8 @@ def execute_seed_retirement(
             if stopped:
                 break
 
+        after_exec_c = probes.free_bytes_fn(ev_root_res)
+        after_exec_d = probes.free_bytes_fn(archive_dir)
         unattempted = len(live_validated) - retired_this_run - failed_n
         post_verify = verify_post_retirement(
             entries,
@@ -1723,7 +1769,10 @@ def execute_seed_retirement(
                 "unattempted_count": unattempted,
                 "logical_bytes_retired": logical_retired,
                 "allocated_bytes_retired": allocated_retired,
+                "before_execute_free": {"c_free_bytes": before_exec_c, "d_free_bytes": before_exec_d},
+                "after_execute_free": {"c_free_bytes": after_exec_c, "d_free_bytes": after_exec_d},
                 "after_free": {"c_free_bytes": after_c, "d_free_bytes": after_d},
+                "observed_execute_c_free_change_bytes": after_exec_c - before_exec_c,
                 "observed_c_free_change_bytes": after_c - baseline["c_free_bytes"],
                 "observed_d_free_change_bytes": after_d - baseline["d_free_bytes"],
                 "sub_batches": sub_batches,
