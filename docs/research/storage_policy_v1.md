@@ -214,9 +214,14 @@ This prevents a single failed cache write from silently corrupting pinned eviden
 
 ### Evidence consumers (compatibility)
 
-Readers resolve evidence in order: legacy `.body` → local CAS → archive CAS (when `KALSHI_ARCHIVE_DIR` available). Call sites: `Fetcher.cached`, `SavedEvidence`, `replay.check_evidence`, settlement scoring, challenger `inputs`, `service._evidence_body`. Missing archive when only an archive copy remains raises a clear error (never silent success).
+Readers supporting CAS fallback resolve evidence in order: legacy `.body` → local CAS → archive CAS (when `KALSHI_ARCHIVE_DIR` available). Verified CAS-capable call sites: `Fetcher.cached`, `read_evidence_payload`, `challenger.inputs.evidence_bodies_ok`, `service._evidence_body`, and v3 `ops.v3.CasSavedEvidence`. Missing archive when only an archive copy remains raises a clear error (never silent success). Note: `SavedEvidence` (`research/sports/live/discover.py`) and `replay.check_evidence` (`research/sports/live/replay.py`) — and callers such as `scoring.score.verify_source`, `scoring.fitted_check.run`, and `challenger.diagnose.recover_capture_history` — were reverted to `.body`-only in commit `cae629d` to preserve the frozen `sports_phase2_capture_v2` `live_code_hash`; `ops.backup._evidence_refs` also lists `.body` paths.
 | `research/storage/refs.py` | Required evidence path set |
 | `research/storage/cleanup.py` | Dry-run default cleanup planner (includes inventory `*.tmp`) |
 | `research/storage/health.py` | Disk health assessment |
 | `research/storage/run.py` | CLI |
 | `tests/test_storage.py` | Cleanup safety, CAS, expiration, disk-full, protected evidence |
+
+## Historical retirement record
+
+- **DU-1B.3C (2026-12-15 / run `20261216T143519Z`) — `BLOCKED` (`REFERENCE_BLOCKED`), `0 / 1,234` deleted:** Controlled seed retirement preflight against sealed manifest `du1b2_seed_initial` (`55e11d5968d750cda249c8505736a04df537aaeb31933c1b21f8aefbf9f5253b`) passed manifest, source, authoritative `D:` CAS, independent `C:` backup, physical independence, lock, task, and policy gates, plus `5/5` scratch recovery from both `D:` CAS and `C:` backup, but stopped with zero deletions because `371 / 1,234` seed `.body` files are referenced by `324` accepted `WINDOW_CAPTURE` records consumed by `.body`-only frozen `SavedEvidence` / `replay.check_evidence`. See `docs/research/du1b3_seed_retirement_2026-12-15.md`.
+
